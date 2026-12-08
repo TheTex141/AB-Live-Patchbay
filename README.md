@@ -12,7 +12,7 @@
 
 ### Modules
 
-Text · Number / score · Toggle · Colour · Picker (dropdown or buttons, with extra columns + image path) · Slots (on-air talent, couch) · Match A vs B (scores, logos, swap, BO1–BO7, winner) · Matches (several A vs B fixtures with times, status, the match on air, and an automatic standings table) · Map veto (ban/pick/decider, follows the match, filters maps by game, images like `AncientPICK.png`, sides, results) · Table (standings, brackets, schedules; sorted + ranked output) · Ticker · Rotator (sponsors/ads on a timer) · Timer / clock (type a length, count down to a time of day, or set the clock by hand) · Formula · Heading / note
+Text · Number / score · Toggle · Colour · Picker (dropdown or buttons, with extra columns + image path) · Slots (on-air talent, couch) · Match A vs B (scores, logos, swap, BO1–BO7, winner) · Matches (several A vs B fixtures with times, status, the match on air — which also drives your Match panel, both ways — and an automatic standings table) · Map veto (ban/pick/decider, follows the match, filters maps by game, images like `AncientPICK.png`, sides, results) · Table (standings, brackets, schedules; sorted + ranked output) · Ticker · Rotator (sponsors/ads on a timer) · Timer / clock (type a length, count down to a time of day, or set the clock by hand) · Formula · Heading / note
 
 Every module can have its own accent colour. Column names are `<KEY>_<FIELD>` and can be renamed to anything.
 

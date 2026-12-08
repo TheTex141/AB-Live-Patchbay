@@ -220,12 +220,13 @@
     matches: {
       name: 'Matches (fixtures & standings)', icon: '⚔⚔', cat: 'Esports', desc: 'Several A vs B matches in one module — fixtures, results and the live match — with an automatic standings table.',
       size: [12, 7], cfg: {
-        label: 'Matches', key: 'MATCHES', count: 4, labels: '', format: 'BO3', scores: true, times: true, status: true,
+        label: 'Matches', key: 'MATCHES', pushTo: '', count: 4, labels: '', format: 'BO3', scores: true, times: true, status: true,
         standings: true, winPts: 3, drawPts: 1, lossPts: 0, sortBy: 'pts',
         source: 'list', list: '', col: '', options: '', extra: [], filterCol: '', filterBy: '', imgPath: '', imgCol: '', imgSuffix: '',
       },
       val: { rows: [], live: 0 },
       fields: [...BASE,
+        { k: 'pushTo', label: 'Put on air / Live sends the match to', t: 'module', types: ['versus'], blank: 'The first Match panel (automatic)', pre: [['none', 'Nowhere — keep it in this module']] },
         { k: 'count', label: 'Matches to start with', t: 'number' },
         { k: 'labels', label: 'Match names (one per line, e.g. Quarter-final 1)', t: 'textarea' },
         { k: 'format', label: 'Series', t: 'select', options: [['', 'None'], ['BO1', 'Best of 1'], ['BO3', 'Best of 3'], ['BO5', 'Best of 5'], ['BO7', 'Best of 7']] },

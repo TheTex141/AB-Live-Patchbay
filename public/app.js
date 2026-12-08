@@ -566,6 +566,32 @@
       h('button', { class: 'st-btn', onclick: () => onset(clamp(E.num(value) + step)) }, '+'));
   };
 
+  // ---- Matches ⇄ Match panel: the match on air in a Matches module mirrors into a Match (A vs B) panel
+  function linkedVersus(m) {
+    const t = m.cfg.pushTo;
+    if (t === 'none') return null;
+    if (t) { const x = E.findModule(A.project, t); return x && x.type === 'versus' ? x : null; }
+    return E.allModules(A.project).find((x) => x.type === 'versus') || null;
+  }
+  function pushToVersus(m, row) {
+    const vs = linkedVersus(m); if (!vs || !row) return;
+    const cur = val(vs), next = { ...cur, a: str(row.a), b: str(row.b), sa: E.num(row.sa), sb: E.num(row.sb) };
+    if (JSON.stringify(cur) !== JSON.stringify(next)) setValue(vs.id, next);
+  }
+  // scores or teams changed on the Match panel → update the on-air match in any Matches module that feeds it
+  function pullFromVersus(vs, vv) {
+    for (const m of E.allModules(A.project)) {
+      if (m.type !== 'matches' || !linkedVersus(m) || linkedVersus(m).id !== vs.id) continue;
+      const mv = val(m), i = E.num(mv.live);
+      const rows = (mv.rows || []).map((r) => ({ ...r }));
+      while (rows.length <= i) rows.push({});
+      const r = rows[i];
+      if (r.a === vv.a && r.b === vv.b && E.num(r.sa) === E.num(vv.sa) && E.num(r.sb) === E.num(vv.sb)) continue;
+      rows[i] = { ...r, a: vv.a, b: vv.b, sa: E.num(vv.sa), sb: E.num(vv.sb) };
+      setValue(m.id, { ...mv, rows });
+    }
+  }
+
   const RENDER = {
     heading(m) {
       return h('div', { class: 'heading s-' + (m.cfg.style || 'title') }, h('div', { class: 'h-text' }, m.cfg.text), m.cfg.sub ? h('div', { class: 'h-sub' }, m.cfg.sub) : null);
@@ -611,7 +637,7 @@
         i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => { const nv = vals.slice(); [nv[i - 1], nv[i]] = [nv[i], nv[i - 1]]; setValue(m.id, nv); } }, '↑') : h('span'))));
     },
     versus(m, v, ctx) {
-      const c = m.cfg, set = (patch) => setValue(m.id, { ...v, ...patch });
+      const c = m.cfg, set = (patch) => { const nv = { ...v, ...patch }; setValue(m.id, nv); pullFromVersus(m, nv); };
       const side = (k, sk, label) => h('div', { class: 'vs-side vs-' + k },
         h('div', { class: 'vs-label' }, label),
         selectEl(m, ctx, v[k], (x) => set({ [k]: x }), { exclude: new Set([v[k === 'a' ? 'b' : 'a']]) }),
@@ -630,7 +656,18 @@
       const c = m.cfg, M = ctx.matchRows(m, v), names = E.lines(c.labels);
       const rows = M.map((_, i) => ({ ...((v.rows || [])[i] || {}) }));
       const save = (nr, patch = {}, quiet) => setValue(m.id, { ...v, rows: nr, ...patch }, { quiet });
-      const set = (i, patch, quiet) => { const nr = rows.map((r) => ({ ...r })); nr[i] = { ...nr[i], ...patch }; save(nr, {}, quiet); };
+      const target = linkedVersus(m);
+      const set = (i, patch, quiet) => {
+        const nr = rows.map((r) => ({ ...r })); nr[i] = { ...nr[i], ...patch };
+        if (patch.status === 'Live') { save(nr, { live: i }); pushToVersus(m, nr[i]); return; }   // Live = put it on air
+        save(nr, {}, quiet);
+        if (i === E.num(v.live) && ('a' in patch || 'b' in patch || 'sa' in patch || 'sb' in patch)) pushToVersus(m, nr[i]);
+      };
+      const onAir = (i) => {
+        const nr = rows.map((r) => ({ ...r }));
+        if (c.status && !nr[i].status) nr[i].status = 'Live';
+        save(nr, { live: i }); pushToVersus(m, nr[i]);
+      };
       const mini = (val, onset) => h('div', { class: 'mini-step' },
         h('button', { onclick: () => onset(Math.max(0, E.num(val) - 1)) }, '−'),
         h('span', { class: 'ms-val' }, E.num(val)),
@@ -651,7 +688,7 @@
           team(i, 'b', r, 'b'),
           h('div', { class: 'mt-ctl' },
             c.status ? h('div', { class: 'seg sm' }, ['Upcoming', 'Live', 'Final'].map((st) => h('button', { class: mr.status === st ? 'on' : '', onclick: () => set(i, { status: st }) }, st))) : null,
-            h('button', { class: 'btn xs ' + (live ? 'primary' : 'ghost'), title: 'Make this the match on air (the LIVE_ columns)', onclick: () => save(rows, { live: i }) }, live ? '● On air' : 'Put on air'),
+            h('button', { class: 'btn xs ' + (live ? 'primary' : 'ghost'), title: 'Make this the match on air (the LIVE_ columns)', onclick: () => onAir(i) }, live ? '● On air' : 'Put on air'),
             h('button', { class: 'icon-x sm', title: 'Swap teams', onclick: () => set(i, { a: r.b || '', b: r.a || '', sa: r.sb || 0, sb: r.sa || 0 }) }, '⇄'),
             M.length > 1 ? h('button', { class: 'icon-x sm', title: 'Delete match', onclick: () => { if (confirm('Delete this match?')) save(rows.filter((_, k) => k !== i), { live: Math.max(0, Math.min(v.live > i ? v.live - 1 : v.live, M.length - 2)) }); } }, '×') : null));
       }));
@@ -666,6 +703,7 @@
       return h('div', { class: 'col' }, list,
         h('div', { class: 'row wrap' },
           h('button', { class: 'btn sm', onclick: () => save([...rows, {}]) }, '+ Match'),
+          target ? h('span', { class: 'chip on', title: 'Put on air or Live copies the teams and scores to this panel, and score changes go both ways' }, '⇄ On air → ' + (target.cfg.label || 'Match')) : null,
           h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear every score and status?')) save(rows.map((r) => ({ a: r.a, b: r.b, time: r.time }))); } }, 'Reset scores'),
           c.standings ? h('span', { class: 'dim small' }, `Table counts ${c.status ? 'matches marked Final' : 'finished series'} · win ${E.num(c.winPts, 3)} / draw ${E.num(c.drawPts, 1)} / loss ${E.num(c.lossPts, 0)}`) : null),
         table);
@@ -939,7 +977,7 @@
         h('button', { class: 'btn sm ghost', type: 'button', onclick: (e) => { e.preventDefault(); setTab('lists'); } }, 'Folders')));
       case 'module': {
         const mods = E.allModules(A.project).filter((x) => x.id !== m.id && x.type !== 'heading' && (!f.types || f.types.includes(x.type)));
-        return wrap(h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, opt('', f.blank || '—', !v), mods.map((x) => opt(x.id, `${x.cfg.label || E.TYPES[x.type].name} (${x.cfg.key || x.type})`, x.id === v))));
+        return wrap(h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, opt('', f.blank || '—', !v), (f.pre || []).map(([k, l]) => opt(k, l, k === v)), mods.map((x) => opt(x.id, `${x.cfg.label || E.TYPES[x.type].name} (${x.cfg.key || x.type})`, x.id === v))));
       }
       case 'tablecol': return wrap(h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, opt('', f.blank, !v), (c.columns || []).map((x) => opt(x.name, x.name, x.name === v))));
       case 'columns': return columnsEditor(m, upd);
