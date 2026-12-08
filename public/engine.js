@@ -186,11 +186,13 @@
 
     versus: {
       name: 'Match (A vs B)', icon: '⚔', cat: 'Esports', desc: 'Two teams with scores, logos, swap sides and series format.',
-      size: [8, 4], cfg: { label: 'Match', key: 'MATCH', nameA: 'Team A', nameB: 'Team B', format: 'BO3', scores: true, rowsLayout: false, source: 'list', list: '', col: '', options: '', extra: [], filterCol: '', filterBy: '', imgPath: '', imgCol: '', imgSuffix: '' },
+      size: [8, 4], cfg: { label: 'Match', key: 'MATCH', nameA: 'Team A', nameB: 'Team B', format: 'BO3', scores: true, imgScore: false, photoPath: '', rowsLayout: false, source: 'list', list: '', col: '', options: '', extra: [], filterCol: '', filterBy: '', imgPath: '', imgCol: '', imgSuffix: '' },
       val: { a: '', b: '', sa: 0, sb: 0 },
       fields: [...BASE, { k: 'nameA', label: 'Left label', t: 'text' }, { k: 'nameB', label: 'Right label', t: 'text' },
         { k: 'format', label: 'Series', t: 'select', options: [['', 'None'], ['BO1', 'Best of 1'], ['BO3', 'Best of 3'], ['BO5', 'Best of 5'], ['BO7', 'Best of 7']] },
         { k: 'scores', label: 'Show scores', t: 'bool' },
+        { k: 'imgScore', label: 'Add the score to image names (Boba0.png, Boba1.png…)', t: 'bool', when: (c) => c.imgPath && c.scores },
+        { k: 'photoPath', label: 'Second picture: folder (outputs A_PHOTO / B_PHOTO)', t: 'path', blank: '— none —', group: 'Image' },
         { k: 'rowsLayout', label: 'Also output as rows (TEAM 1 / TEAM 2)', t: 'bool' },
         ...SOURCE_FIELDS, ...IMAGE_FIELDS],
       out: (m, v, ctx) => {
@@ -205,13 +207,15 @@
         for (const x of ctx.extras(m, [ra])) o.push({ ...x, f: 'A_' + x.f });
         for (const x of ctx.extras(m, [rb])) o.push({ ...x, f: 'B_' + x.f });
         if (c.imgPath) {
-          o.push({ f: 'A_LOGO', kind: 'image', rows: [ctx.imgFor(m, v.a, ra)] }, { f: 'B_LOGO', kind: 'image', rows: [ctx.imgFor(m, v.b, rb)] });
+          const sx = (n) => (c.imgScore && c.scores ? String(n) : '');
+          o.push({ f: 'A_LOGO', kind: 'image', rows: [ctx.imgFor(m, v.a, ra, sx(sa))] }, { f: 'B_LOGO', kind: 'image', rows: [ctx.imgFor(m, v.b, rb, sx(sb))] });
         }
+        if (c.photoPath) o.push({ f: 'A_PHOTO', kind: 'image', rows: [ctx.img(c.photoPath, v.a)] }, { f: 'B_PHOTO', kind: 'image', rows: [ctx.img(c.photoPath, v.b)] });
         if (c.format) o.push({ f: 'FORMAT', kind: 'text', rows: [str(c.format)] }, { f: 'WINNER', kind: 'text', rows: [winner] });
         if (c.rowsLayout) {
           o.push({ f: 'TEAM', kind: 'text', rows: [str(v.a), str(v.b)] });
           if (c.scores) o.push({ f: 'TEAM_SCORE', kind: 'text', rows: [String(sa), String(sb)] });
-          if (c.imgPath) o.push({ f: 'TEAM_LOGO', kind: 'image', rows: [ctx.imgFor(m, v.a, ra), ctx.imgFor(m, v.b, rb)] });
+          if (c.imgPath) o.push({ f: 'TEAM_LOGO', kind: 'image', rows: [ctx.imgFor(m, v.a, ra, c.imgScore && c.scores ? String(sa) : ''), ctx.imgFor(m, v.b, rb, c.imgScore && c.scores ? String(sb) : '')] });
         }
         return o;
       },
@@ -220,7 +224,7 @@
     matches: {
       name: 'Matches (fixtures & standings)', icon: '⚔⚔', cat: 'Esports', desc: 'Several A vs B matches in one module — fixtures, results and the live match — with an automatic standings table.',
       size: [12, 7], cfg: {
-        label: 'Matches', key: 'MATCHES', pushTo: '', count: 4, labels: '', format: 'BO3', scores: true, times: true, status: true,
+        label: 'Matches', key: 'MATCHES', pushTo: '', count: 4, imgScore: false, labels: '', format: 'BO3', scores: true, times: true, status: true,
         standings: true, winPts: 3, drawPts: 1, lossPts: 0, sortBy: 'pts',
         source: 'list', list: '', col: '', options: '', extra: [], filterCol: '', filterBy: '', imgPath: '', imgCol: '', imgSuffix: '',
       },
@@ -230,7 +234,8 @@
         { k: 'count', label: 'Matches to start with', t: 'number' },
         { k: 'labels', label: 'Match names (one per line, e.g. Quarter-final 1)', t: 'textarea' },
         { k: 'format', label: 'Series', t: 'select', options: [['', 'None'], ['BO1', 'Best of 1'], ['BO3', 'Best of 3'], ['BO5', 'Best of 5'], ['BO7', 'Best of 7']] },
-        { k: 'scores', label: 'Scores', t: 'bool' }, { k: 'times', label: 'Start times', t: 'bool' }, { k: 'status', label: 'Status (Upcoming / Live / Final)', t: 'bool' },
+        { k: 'scores', label: 'Scores', t: 'bool' }, { k: 'times', label: 'Start times', t: 'bool' },
+        { k: 'imgScore', label: 'Add the score to on-air image names (Boba0.png…)', t: 'bool', when: (c) => c.imgPath && c.scores }, { k: 'status', label: 'Status (Upcoming / Live / Final)', t: 'bool' },
         { k: 'standings', label: 'Work out a standings table from the results', t: 'bool', group: 'Standings' },
         { k: 'winPts', label: 'Points for a win', t: 'number', when: (c) => c.standings },
         { k: 'drawPts', label: 'Points for a draw', t: 'number', when: (c) => c.standings },
@@ -256,8 +261,15 @@
           o.push({ f: 'LIVE_LABEL', kind: 'text', rows: [names[v.live] || `Match ${v.live + 1}`] },
             { f: 'LIVE_A_NAME', kind: 'text', rows: [str(cur.a)] }, { f: 'LIVE_B_NAME', kind: 'text', rows: [str(cur.b)] });
           if (c.scores) o.push({ f: 'LIVE_A_SCORE', kind: 'text', rows: [String(cur.sa)] }, { f: 'LIVE_B_SCORE', kind: 'text', rows: [String(cur.sb)] });
-          if (c.imgPath) o.push({ f: 'LIVE_A_LOGO', kind: 'image', rows: [ctx.imgFor(m, cur.a, cur.ra)] }, { f: 'LIVE_B_LOGO', kind: 'image', rows: [ctx.imgFor(m, cur.b, cur.rb)] });
+          const sx = (n) => (c.imgScore && c.scores ? String(n) : '');
+          if (c.imgPath) o.push({ f: 'LIVE_A_LOGO', kind: 'image', rows: [ctx.imgFor(m, cur.a, cur.ra, sx(cur.sa))] }, { f: 'LIVE_B_LOGO', kind: 'image', rows: [ctx.imgFor(m, cur.b, cur.rb, sx(cur.sb))] });
         }
+        // the match after the one on air — for "up next" graphics (plain images, no score)
+        const ni = (Number(v.live) || 0) + 1, nx = M[ni];
+        o.push({ f: 'NEXT_LABEL', kind: 'text', rows: [nx ? names[ni] || `Match ${ni + 1}` : ''] },
+          { f: 'NEXT_A_NAME', kind: 'text', rows: [nx ? str(nx.a) : ''] }, { f: 'NEXT_B_NAME', kind: 'text', rows: [nx ? str(nx.b) : ''] });
+        if (c.times) o.push({ f: 'NEXT_TIME', kind: 'text', rows: [nx ? str(nx.time) : ''] });
+        if (c.imgPath) o.push({ f: 'NEXT_A_LOGO', kind: 'image', rows: [nx ? ctx.imgFor(m, nx.a, nx.ra) : ctx.blank] }, { f: 'NEXT_B_LOGO', kind: 'image', rows: [nx ? ctx.imgFor(m, nx.b, nx.rb) : ctx.blank] });
         if (c.standings) {
           const T = ctx.standings(m, M);
           o.push({ f: 'TABLE_POS', kind: 'text', rows: T.map((t) => ordinal(t.pos)) },

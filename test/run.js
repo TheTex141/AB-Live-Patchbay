@@ -131,4 +131,25 @@ t('matches: several fixtures, live match, standings', () => {
   assert.strictEqual(c.GROUPB_A_LOGO[1], 'D:\\Show\\Datalink\\Logos\\Team Bravo.png');
 });
 
+t('player cards: score in image names, up next, second photo, .Fill.Bitmap fields', () => {
+  const titles = B.parsePreset(fs.readFileSync(path.join(__dirname, 'fixtures/jj26.vmix'), 'utf8'));
+  const vs = titles.find((x) => x.title === 'Gt_VS.gtzip');
+  assert.strictEqual(vs.fields.find((f) => f.name === 'Score L.Fill.Bitmap').kind, 'image');
+  assert.strictEqual(B.fieldBase('Score L.Fill.Bitmap'), 'Score L');
+  const p = E.newProject('x');
+  p.profiles = [{ id: 'r', name: 'PC', root: 'C:\\JJ26\\' }]; p.settings.profile = 'r';
+  p.paths = [{ id: 'S', name: 'Scores', value: '{ROOT}Scores\\', ext: '.png' }, { id: 'L', name: 'L3', value: '{ROOT}L3 Photos\\', ext: '.png' }];
+  p.lists = [{ id: 'P', name: 'Players', columns: ['Names'], rows: [['Boba'], ['Pedguin'], ['Martyn'], ['Ravs']] }];
+  const src = { list: 'P', col: 'Names', imgPath: 'S', imgScore: true };
+  p.pages[0].modules.push({ id: 'vs', type: 'versus', x: 0, y: 0, w: 8, h: 4, cfg: { ...E.TYPES.versus.cfg, ...src, photoPath: 'L' } },
+    { id: 'mt', type: 'matches', x: 0, y: 4, w: 12, h: 7, cfg: { ...E.TYPES.matches.cfg, key: 'MATCHES', ...src } });
+  const c = Object.fromEntries(E.buildColumns(p, { vs: { a: 'Boba', b: 'Pedguin', sa: 0, sb: 2 }, mt: { live: 0, rows: [{ a: 'Boba', b: 'Pedguin', sa: 0, sb: 2 }, { a: 'Martyn', b: 'Ravs' }] } }).map((x) => [x.name, x.rows]));
+  assert.strictEqual(c.MATCH_A_LOGO[0], 'C:\\JJ26\\Scores\\Boba0.png');
+  assert.strictEqual(c.MATCH_B_LOGO[0], 'C:\\JJ26\\Scores\\Pedguin2.png');
+  assert.strictEqual(c.MATCH_A_PHOTO[0], 'C:\\JJ26\\L3 Photos\\Boba.png');
+  assert.strictEqual(c.MATCHES_LIVE_B_LOGO[0], 'C:\\JJ26\\Scores\\Pedguin2.png');
+  assert.strictEqual(c.MATCHES_NEXT_A_LOGO[0], 'C:\\JJ26\\Scores\\Martyn.png');
+  assert.strictEqual(c.MATCHES_NEXT_B_NAME[0], 'Ravs');
+});
+
 console.log(`\n  ${n} passed\n`);

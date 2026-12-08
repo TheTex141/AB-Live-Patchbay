@@ -27,7 +27,9 @@
   const aliasOf = {};
   ALIASES.forEach((g, i) => g.forEach((w) => { aliasOf[w] = i; }));
 
-  function fieldBase(field) { return String(field).replace(/\.(Text|Source|Fill\.Color|Color|Visible)$/i, '').trim(); }
+  function fieldBase(field) { return String(field).replace(/\.(Text|Source|Fill\.Bitmap|Bitmap|Fill\.Color|Color|Visible)$/i, '').trim(); }
+  // image layers (.Source) and shapes filled with a picture (.Fill.Bitmap) both take a file path
+  const IMAGE_FIELD = /\.(Source|Fill\.Bitmap|Bitmap)$/i;
   function splitNumbered(base) {
     let m = base.match(/^(.*?\D)[\s_#.\-]*(\d+)$/);
     if (m && m[1].trim()) return { name: m[1].replace(/[\s_#.\-]+$/, ''), n: +m[2] };
@@ -290,7 +292,7 @@
       const ire = /<item\b[^>]*name="([^"]*)"[^>]*>[\s\S]*?<value>([\s\S]*?)<\/value>/g; let it;
       while ((it = ire.exec(items))) values[decodeXml(it[1])] = decodeXml(it[2]);
       const title = decodeXml(a.Title || a.OriginalTitle || fileRef.replace(/\\/g, '/').split('/').pop());
-      titles.push({ key: a.Key, number, title, file: fileRef, fields: fields.map((x) => ({ name: x.name, kind: /\.Source$/i.test(x.name) ? 'image' : 'text', value: values[x.name] ?? '', linked: x.linked })) });
+      titles.push({ key: a.Key, number, title, file: fileRef, fields: fields.map((x) => ({ name: x.name, kind: IMAGE_FIELD.test(x.name) ? 'image' : 'text', value: values[x.name] ?? '', linked: x.linked })) });
     }
     return titles;
   }
@@ -299,13 +301,13 @@
     text = String(text || '');
     const out = [], seen = new Set();
     const xmlRe = /<(text|image)\b[^>]*name="([^"]+)"/gi; let m;
-    while ((m = xmlRe.exec(text))) { const n = decodeXml(m[2]); if (!seen.has(n)) { seen.add(n); out.push({ name: n, kind: m[1].toLowerCase() === 'image' || /\.Source$/i.test(n) ? 'image' : 'text' }); } }
+    while ((m = xmlRe.exec(text))) { const n = decodeXml(m[2]); if (!seen.has(n)) { seen.add(n); out.push({ name: n, kind: m[1].toLowerCase() === 'image' || IMAGE_FIELD.test(n) ? 'image' : 'text' }); } }
     if (out.length) return out;
     for (let l of text.split(/[\r\n,;\t]+/)) {
       l = l.trim(); if (!l) continue;
-      let kind = /\.Source$/i.test(l) || /^(img|image)\s*[:=]/i.test(l) ? 'image' : 'text';
+      let kind = IMAGE_FIELD.test(l) || /^(img|image)\s*[:=]/i.test(l) ? 'image' : 'text';
       l = l.replace(/^(img|image|text)\s*[:=]\s*/i, '');
-      if (!/\.(Text|Source)$/i.test(l)) l += kind === 'image' ? '.Source' : '.Text';
+      if (!/\.(Text|Source|Fill\.Bitmap|Bitmap)$/i.test(l)) l += kind === 'image' ? '.Source' : '.Text';
       if (!seen.has(l)) { seen.add(l); out.push({ name: l, kind }); }
     }
     return out;
