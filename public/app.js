@@ -23,7 +23,11 @@
     return el;
   }
   const opt = (value, label, sel) => h('option', { value, selected: sel }, label == null ? value : label);
-  function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2200); }
+  function toast(msg, undo) {
+    const t = $('#toast'); t.textContent = msg;
+    if (undo) t.append(h('button', { class: 'toast-undo', onclick: () => { undo(); t.classList.remove('show'); } }, 'Undo'));
+    t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), undo ? 6000 : 2200);
+  }
   function modal(title, body, { wide } = {}) {
     $('#modal-title').textContent = title;
     const b = $('#modal-body'); b.innerHTML = ''; b.append(body);
@@ -690,7 +694,11 @@
             c.status ? h('div', { class: 'seg sm' }, ['Upcoming', 'Live', 'Final'].map((st) => h('button', { class: mr.status === st ? 'on' : '', onclick: () => set(i, { status: st }) }, st))) : null,
             h('button', { class: 'btn xs ' + (live ? 'primary' : 'ghost'), title: 'Make this the match on air (the LIVE_ columns)', onclick: () => onAir(i) }, live ? '● On air' : 'Put on air'),
             h('button', { class: 'icon-x sm', title: 'Swap teams', onclick: () => set(i, { a: r.b || '', b: r.a || '', sa: r.sb || 0, sb: r.sa || 0 }) }, '⇄'),
-            M.length > 1 ? h('button', { class: 'icon-x sm', title: 'Delete match', onclick: () => { if (confirm('Delete this match?')) save(rows.filter((_, k) => k !== i), { live: Math.max(0, Math.min(v.live > i ? v.live - 1 : v.live, M.length - 2)) }); } }, '×') : null));
+            M.length > 1 ? h('button', { class: 'icon-x sm', title: 'Delete match', onclick: () => {
+              const before = E.clone(v);
+              save(rows.filter((_, k) => k !== i), { live: Math.max(0, Math.min(v.live > i ? v.live - 1 : v.live, M.length - 2)) });
+              toast(`${names[i] || 'Match ' + (i + 1)} deleted`, () => setValue(m.id, before));
+            } }, '×') : null));
       }));
       let table = null;
       if (c.standings) {
@@ -733,7 +741,7 @@
     },
     table(m, v, ctx) {
       const cols = m.cfg.columns || [];
-      const n = Math.max(E.num(m.cfg.rows, 0), (v.rows || []).length);
+      const n = (v.rows || []).length || E.num(m.cfg.rows, 0);
       const rows = Array.from({ length: n }, (_, i) => cols.map((_, j) => ((v.rows || [])[i] || [])[j] ?? ''));
       const save = (nr, quiet) => setValue(m.id, { ...v, rows: nr }, { quiet });
       const cell = (i, j) => {
@@ -753,7 +761,7 @@
         h('div', { class: 'table-scroll' }, h('table', { class: 'grid-table' },
           h('thead', null, h('tr', null, h('th', null, '#'), cols.map((c) => h('th', null, c.name)), h('th'))),
           h('tbody', null, rows.map((r, i) => h('tr', null, h('td', { class: 'num' }, i + 1), cols.map((_, j) => h('td', null, cell(i, j))),
-            h('td', null, h('button', { class: 'icon-x sm', title: 'Delete row', onclick: () => save(rows.filter((_, k) => k !== i)) }, '×'))))))),
+            h('td', null, h('button', { class: 'icon-x sm', title: 'Delete row', onclick: () => { const before = E.clone(v); save(rows.filter((_, k) => k !== i)); toast(`Row ${i + 1} deleted`, () => setValue(m.id, before)); } }, '×'))))))),
         h('div', { class: 'row' },
           h('button', { class: 'btn sm', onclick: () => save([...rows, cols.map(() => '')]) }, '+ Row'),
           h('button', { class: 'btn sm ghost', onclick: () => pasteRows(cols.length, (data) => save(data.map((r) => cols.map((c, j) => (c.type === 'number' && r[j] !== '' && r[j] != null ? E.num(r[j]) : str(r[j])))))) }, 'Paste from sheet'),

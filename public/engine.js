@@ -326,7 +326,7 @@
         { k: 'rankStyle', label: 'Position style', t: 'select', options: [['ordinal', '1st, 2nd…'], ['number', '1, 2…']], when: (c) => c.rank }],
       out: (m, v, ctx) => {
         const cols = m.cfg.columns || [];
-        const n = Math.max(num(m.cfg.rows, 0), (v.rows || []).length);
+        const n = (v.rows || []).length || num(m.cfg.rows, 0);
         let rows = Array.from({ length: n }, (_, i) => cols.map((_, j) => ((v.rows || [])[i] || [])[j]));
         const si = cols.findIndex((c) => c.name === m.cfg.sortBy);
         if (si >= 0) {
@@ -566,7 +566,8 @@
     }
     // matches module: one clean record per match
     function matchRows(m, v) {
-      const n = Math.max(num(m.cfg.count, 0), (v.rows || []).length, 1);
+      // the starting count only applies until the operator has a list of their own (so deleting works)
+      const n = (v.rows || []).length || Math.max(num(m.cfg.count, 0), 1);
       const bo = parseInt(str(m.cfg.format).replace(/\D/g, ''), 10) || 0, need = bo ? Math.ceil(bo / 2) : 0;
       return Array.from({ length: n }, (_, i) => {
         const r = (v.rows || [])[i] || {};
