@@ -633,7 +633,7 @@
       const used = new Set(rows.map((r) => r.map).filter(Boolean));
       const sides = E.lines(c.sideOptions);
       return h('div', { class: 'col' },
-        h('table', { class: 'grid-table veto' },
+        h('div', { class: 'table-scroll' }, h('table', { class: 'grid-table veto' },
           h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, 'Action'), h('th', null, 'Team'), h('th', null, 'Map'), c.sides ? h('th', null, 'Side') : null, c.results ? h('th', null, 'Winner') : null, c.results ? h('th', null, 'Score') : null)),
           h('tbody', null, seq.map((action, i) => {
             const r = rows[i], team = r.team || (action === 'DECIDER' ? '' : i % 2 ? 'B' : 'A');
@@ -645,7 +645,7 @@
               c.sides ? h('td', null, played ? h('select', { class: 'inp sm', onchange: (e) => set(i, { side: e.target.value }) }, opt('', '—', !r.side), sides.map((s) => opt(s, s, s === r.side))) : null) : null,
               c.results ? h('td', null, played ? h('select', { class: 'inp sm', onchange: (e) => set(i, { winner: e.target.value }) }, opt('', '—', !r.winner), opt('A', teams.A, r.winner === 'A'), opt('B', teams.B, r.winner === 'B')) : null) : null,
               c.results ? h('td', null, played ? h('input', { class: 'inp sm mono', style: { width: '72px' }, placeholder: '13-9', value: r.score || '', onchange: (e) => set(i, { score: e.target.value }) }) : null) : null);
-          }))),
+          })))),
         h('div', { class: 'row' }, h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear the whole veto?')) setValue(m.id, { rows: [] }); } }, 'Reset veto'),
           h('span', { class: 'dim small' }, `${teams.A} vs ${teams.B} · ${seq.length} steps`)));
     },
