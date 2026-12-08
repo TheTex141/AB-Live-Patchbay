@@ -18,6 +18,8 @@ jobs:
       - uses: actions/setup-node@v5
         with: { node-version: 22 }
       - run: node test/run.js
+      # stamp this commit on every script/style link so browsers fetch the new version straight away
+      - run: sed -i -E "s/\?v=[0-9a-zA-Z]+/?v=${GITHUB_SHA::7}/g" public/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with: { path: public }
