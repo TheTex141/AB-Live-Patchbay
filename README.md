@@ -1,9 +1,5 @@
 # AB LIVE — Patchbay
 
-**Build vMix controllers from modules, run them from any browser, and feed vMix a live JSON Data Source that AutoLink links by itself.**
-
-Patchbay replaces controller spreadsheets (like the E49 Stage, TradeIt FE Masters and Camp Yog sheets): instead of Controller / Variables / OUTPUT tabs and formulas, you drop modules onto a page, and every module writes its own columns into the feed.
-
 ## How it works
 
 | Spreadsheet | Patchbay |
