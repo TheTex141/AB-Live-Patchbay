@@ -1,0 +1,889 @@
+/* AB LIVE Patchbay — app core: storage/sync, routing, the builder grid, live modules, inspector. */
+(() => {
+  'use strict';
+  const E = window.Engine, CFG = window.CB_CONFIG || {};
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const str = E.str;
+
+  // ------------------------------------------------------------------ tiny DOM helper
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    if (props) for (const [k, v] of Object.entries(props)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else if (k === 'value') el.value = v;
+      else if (k === 'checked' || k === 'selected' || k === 'disabled') el[k] = !!v;
+      else if (k === 'html') el.innerHTML = v;
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    return el;
+  }
+  const opt = (value, label, sel) => h('option', { value, selected: sel }, label == null ? value : label);
+  function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2200); }
+  function modal(title, body, { wide } = {}) {
+    $('#modal-title').textContent = title;
+    const b = $('#modal-body'); b.innerHTML = ''; b.append(body);
+    $('#modal .modal-box').classList.toggle('wide', !!wide);
+    $('#modal').hidden = false;
+    return () => { $('#modal').hidden = true; };
+  }
+  $('#modal-x').onclick = () => { $('#modal').hidden = true; };
+  $('#modal').addEventListener('pointerdown', (e) => { if (e.target.id === 'modal') $('#modal').hidden = true; });
+  async function copy(text) { try { await navigator.clipboard.writeText(text); toast('Copied'); } catch { const t = h('textarea', { value: text }); document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); toast('Copied'); } }
+  function download(name, text, type = 'application/json') { const a = h('a', { href: URL.createObjectURL(new Blob([text], { type })), download: name }); document.body.append(a); a.click(); a.remove(); }
+  const keyed = new Map();
+  function later(key, fn, ms) { clearTimeout(keyed.get(key)); keyed.set(key, setTimeout(() => { keyed.delete(key); fn(); }, ms)); }
+  const typing = () => { const a = document.activeElement; return a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable); };
+
+  // ================================================================== STORAGE / SYNC
+  // hosted: Firebase Realtime Database (REST + EventSource)  ·  local: node server.js  ·  browser: localStorage
+  function firebaseStore() {
+    const DB = CFG.databaseURL.replace(/\/+$/, ''), ROOT = CFG.root || 'patchbay';
+    const url = (id, sub) => `${DB}/${ROOT}/${id}${sub ? '/' + sub : ''}.json`;
+    const parse = (s) => { try { return typeof s === 'string' ? JSON.parse(s) : s; } catch { return null; } };
+    const ok = async (r) => { if (!r.ok) throw new Error((await r.text().catch(() => '')) || r.statusText); return r; };
+    return {
+      kind: 'hosted', label: 'Online',
+      async probe() { const r = await fetch(`${DB}/${ROOT}.json?shallow=true`); if (!r.ok) throw new Error(r.status === 401 ? 'Permission denied — publish database.rules.json' : r.statusText); },
+      async list() {
+        const keys = Object.keys((await (await ok(await fetch(`${DB}/${ROOT}.json?shallow=true`))).json()) || {});
+        return Promise.all(keys.map(async (id) => ({ id, ...((await (await fetch(url(id, 'meta'))).json()) || {}) })));
+      },
+      async load(id) {
+        const [p, v] = await Promise.all([fetch(url(id, 'project')).then((r) => r.json()), fetch(url(id, 'values')).then((r) => r.json())]);
+        if (!p) return null;
+        const values = {}; for (const [k, s] of Object.entries(v || {})) values[k] = parse(s);
+        return { project: parse(p), values };
+      },
+      async create(project, values) {
+        const vals = {}; for (const [k, s] of Object.entries(values || {})) vals[k] = JSON.stringify(s);
+        await ok(await fetch(url(project.id), { method: 'PUT', body: JSON.stringify({ project: JSON.stringify(project), values: vals, meta: meta(project) }) }));
+      },
+      async saveProject(p) { await ok(await fetch(url(p.id), { method: 'PATCH', body: JSON.stringify({ project: JSON.stringify(p), meta: meta(p) }) })); },
+      async saveValues(id, patch) { const b = {}; for (const [k, v] of Object.entries(patch)) b[k] = v === undefined ? null : JSON.stringify(v); await ok(await fetch(url(id, 'values'), { method: 'PATCH', body: JSON.stringify(b) })); },
+      async pushFeed(p, values) {
+        const cols = E.buildColumns(p, values);
+        await fetch(url(p.id), { method: 'PATCH', body: JSON.stringify({ table: JSON.stringify(E.buildTable(p, values, Date.now(), cols)), data: JSON.stringify(E.buildData(p, values, Date.now(), cols)), output: E.buildOutput(p, values, Date.now(), cols) }) });
+      },
+      async remove(id) { await fetch(url(id), { method: 'DELETE' }); },
+      subscribe(id, onProject, onValues, onState) {
+        const es1 = new EventSource(url(id, 'project')), es2 = new EventSource(url(id, 'values'));
+        es1.addEventListener('put', (e) => { const d = JSON.parse(e.data); if (d.path === '/' && d.data) onProject(parse(d.data)); });
+        const val = (e, merge) => {
+          const d = JSON.parse(e.data);
+          if (d.path === '/') { const o = {}; for (const [k, s] of Object.entries(d.data || {})) o[k] = parse(s); onValues(o, merge || false); }
+          else onValues({ [d.path.slice(1).split('/')[0]]: parse(d.data) }, true);
+        };
+        es2.addEventListener('put', (e) => val(e, false)); es2.addEventListener('patch', (e) => val(e, true));
+        for (const es of [es1, es2]) { es.onerror = () => onState(false); es.onopen = () => onState(true); }
+        return () => { es1.close(); es2.close(); };
+      },
+      feedURL(id, name = 'output') { return CFG.feedURL ? `${CFG.feedURL.replace(/\/+$/, '')}/c/${id}/${name}.json` : `${DB}/${ROOT}/${id}/output.json`; },
+    };
+  }
+  function serverStore() {
+    const j = async (r) => { if (!r.ok) throw new Error(await r.text()); return r.json(); };
+    const send = (u, method, body) => fetch(u, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(j);
+    return {
+      kind: 'local', label: 'Local server',
+      async probe() { const i = await j(await fetch('api/info')); this.info = i; },
+      list: async () => j(await fetch('api/list')),
+      load: async (id) => { const r = await fetch('api/c/' + id); return r.ok ? r.json() : null; },
+      create: (p, values) => send('api/c/' + p.id, 'PUT', { project: p, values }),
+      saveProject: (p) => send('api/c/' + p.id + '/project', 'PUT', { project: p }),
+      saveValues: (id, patch) => send('api/c/' + id + '/values', 'PATCH', { values: patch }),
+      pushFeed: async () => {},
+      remove: (id) => fetch('api/c/' + id, { method: 'DELETE' }),
+      subscribe(id, onProject, onValues, onState) {
+        const es = new EventSource('api/c/' + id + '/events');
+        es.onmessage = (e) => { const d = JSON.parse(e.data); if (d.project) onProject(d.project); if (d.values) onValues(d.values, !!d.merge); };
+        es.onerror = () => onState(false); es.onopen = () => onState(true);
+        return () => es.close();
+      },
+      feedURL(id, name = 'output') { return new URL(`c/${id}/${name}.json`, location.href).href; },
+    };
+  }
+  function browserStore() {
+    const K = 'abcb.c.', bc = 'BroadcastChannel' in window ? new BroadcastChannel('abcb') : null;
+    const get = (id) => { try { return JSON.parse(localStorage.getItem(K + id)); } catch { return null; } };
+    const put = (id, o) => { try { localStorage.setItem(K + id, JSON.stringify(o)); } catch { /* storage full / blocked */ } };
+    const mem = {};
+    return {
+      kind: 'browser', label: 'This browser',
+      async probe() {},
+      async list() {
+        const out = [];
+        try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith(K)) { const o = get(k.slice(K.length)); if (o && o.project) out.push({ id: o.project.id, ...meta(o.project) }); } } } catch { /* no storage */ }
+        for (const o of Object.values(mem)) if (!out.some((x) => x.id === o.project.id)) out.push({ id: o.project.id, ...meta(o.project) });
+        return out;
+      },
+      async load(id) { return get(id) || mem[id] || null; },
+      async create(p, values) { mem[p.id] = { project: p, values }; put(p.id, mem[p.id]); },
+      async saveProject(p) { const o = get(p.id) || mem[p.id] || { values: {} }; o.project = p; mem[p.id] = o; put(p.id, o); bc && bc.postMessage({ id: p.id, project: p }); },
+      async saveValues(id, patch) { const o = get(id) || mem[id] || {}; o.values = { ...(o.values || {}), ...patch }; mem[id] = o; put(id, o); bc && bc.postMessage({ id, values: patch }); },
+      async pushFeed() {},
+      async remove(id) { delete mem[id]; try { localStorage.removeItem(K + id); } catch { /* */ } },
+      subscribe(id, onProject, onValues, onState) {
+        onState(true);
+        if (!bc) return () => {};
+        const fn = (e) => { if (e.data.id !== id) return; if (e.data.project) onProject(e.data.project); if (e.data.values) onValues(e.data.values, true); };
+        bc.addEventListener('message', fn);
+        return () => bc.removeEventListener('message', fn);
+      },
+      feedURL() { return ''; },
+    };
+  }
+  function meta(p) { return { name: p.name, updated: Date.now(), modules: p.pages.reduce((a, pg) => a + pg.modules.length, 0), pages: p.pages.length }; }
+
+  async function pickStore() {
+    const notes = [];
+    if (CFG.databaseURL) { const s = firebaseStore(); try { await s.probe(); return { s }; } catch (e) { notes.push('Online database unavailable: ' + e.message); } }
+    if (location.protocol.startsWith('http')) { const s = serverStore(); try { await s.probe(); return { s, notes }; } catch { /* not the local server */ } }
+    return { s: browserStore(), notes };
+  }
+
+  // ================================================================== STATE
+  const A = {
+    store: null, id: null, project: null, values: {}, mode: 'live', tab: 'control', page: null, sel: null,
+    cols: [], hist: [], fut: [], localProjectAt: 0, localValAt: {}, unsub: null, online: false,
+  };
+  const panels = {};   // filled by panels.js
+
+  function rebuildCols() { A.cols = E.buildColumns(A.project, A.values, Date.now()); }
+  function feedSoon() { later('feed', () => A.store.pushFeed(A.project, A.values).catch(() => {}), 120); }
+
+  // project (config) change
+  function commit(mutate, { render = 'all', history = true } = {}) {
+    if (history) { A.hist.push(JSON.stringify(A.project)); if (A.hist.length > 60) A.hist.shift(); A.fut = []; }
+    if (mutate) mutate(A.project);
+    A.localProjectAt = Date.now();
+    later('saveProject', () => A.store.saveProject(A.project).then(() => setSync(true)).catch((e) => setSync(false, e.message)), 250);
+    rebuildCols(); feedSoon(); applyTheme();
+    if (render === 'all') renderTab();
+    else if (render === 'canvas') { renderCanvas(); }
+    $('#ctl-name').textContent = A.project.name;
+  }
+  function undo(redo) {
+    const from = redo ? A.fut : A.hist, to = redo ? A.hist : A.fut;
+    if (!from.length) return toast(redo ? 'Nothing to redo' : 'Nothing to undo');
+    to.push(JSON.stringify(A.project));
+    A.project = E.sanitizeProject(JSON.parse(from.pop()));
+    commit(null, { history: false });
+    toast(redo ? 'Redone' : 'Undone');
+  }
+
+  // live value change
+  function setValue(id, val, { quiet = false } = {}) {
+    A.values[id] = val;
+    A.localValAt[id] = Date.now();
+    later('val:' + id, () => A.store.saveValues(A.id, { [id]: A.values[id] }).then(() => setSync(true)).catch((e) => setSync(false, e.message)), quiet ? 150 : 40);
+    rebuildCols(); feedSoon();
+    refreshModules(quiet ? id : null);
+  }
+  const val = (m) => E.valueOf(m, A.values);
+
+  function setSync(ok, msg) {
+    const c = $('#st-sync');
+    c.className = 'chip ' + (ok ? 'ok' : 'warn');
+    c.textContent = ok ? A.store.label : 'Not saved';
+    c.title = msg || (ok ? 'Changes are saved' + (A.store.kind === 'browser' ? ' in this browser only' : ' and shared with everyone on this link') : '');
+  }
+
+  // ================================================================== ROUTING
+  const params = () => new URLSearchParams(location.search);
+  async function boot() {
+    const { s, notes } = await pickStore();
+    A.store = s;
+    if (notes && notes.length && s.kind === 'browser') banner(notes.join(' · ') + ' — working in this browser only.');
+    const id = params().get('c');
+    if (id) return openController(id);
+    showHome();
+  }
+  function banner(text) { const b = $('#banner'); b.textContent = text; b.hidden = !text; }
+
+  async function openController(id) {
+    let d = null;
+    try { d = await A.store.load(id); } catch (e) { toast(e.message); }
+    if (!d || !d.project) { toast('That controller was not found'); history.replaceState(null, '', location.pathname); return showHome(); }
+    A.id = id; A.project = E.sanitizeProject(d.project); A.values = d.values || {}; A.hist = []; A.fut = [];
+    A.page = A.project.pages[0].id; A.sel = null;
+    document.body.classList.remove('home');
+    $('#ctl-name').textContent = A.project.name;
+    document.title = `${A.project.name} — AB LIVE Patchbay`;
+    rebuildCols(); applyTheme(); setSync(true);
+    if (A.unsub) A.unsub();
+    A.unsub = A.store.subscribe(id, onRemoteProject, onRemoteValues, (ok) => { A.online = ok; if (!ok) setSync(false, 'Reconnecting…'); else setSync(true); });
+    setTab(params().get('tab') || 'control');
+    feedSoon();
+  }
+  function onRemoteProject(p) {
+    if (!p || Date.now() - A.localProjectAt < 1500) return;
+    const s = JSON.stringify(E.sanitizeProject(p));
+    if (s === JSON.stringify(A.project)) return;
+    A.project = JSON.parse(s);
+    if (!A.project.pages.some((pg) => pg.id === A.page)) A.page = A.project.pages[0].id;
+    rebuildCols(); applyTheme(); $('#ctl-name').textContent = A.project.name;
+    if (A.tab === 'control') renderCanvas(); else if (!typing()) renderTab();
+  }
+  function onRemoteValues(vals, merge) {
+    let changed = false;
+    if (!merge) { for (const k of Object.keys(A.values)) if (!(k in vals) && !(Date.now() - (A.localValAt[k] || 0) < 1500)) { delete A.values[k]; changed = true; } }
+    for (const [k, v] of Object.entries(vals || {})) {
+      if (Date.now() - (A.localValAt[k] || 0) < 1500) continue;
+      if (JSON.stringify(A.values[k]) === JSON.stringify(v)) continue;
+      if (v == null) delete A.values[k]; else A.values[k] = v;
+      changed = true;
+    }
+    if (changed) { rebuildCols(); refreshModules(); if (A.tab === 'link' && panels.linkRefresh) panels.linkRefresh(); }
+  }
+
+  // ================================================================== HOME (all controllers)
+  async function showHome() {
+    if (A.unsub) { A.unsub(); A.unsub = null; }
+    A.id = null; A.project = null;
+    document.body.classList.add('home');
+    document.title = 'Patchbay — AB LIVE';
+    $('#ctl-name').textContent = '';
+    applyTheme();
+    const main = $('#main'); main.innerHTML = '';
+    const listEl = h('div', { class: 'home-list' }, h('div', { class: 'dim' }, 'Loading…'));
+    main.append(h('div', { class: 'home' },
+      h('div', { class: 'home-hero' },
+        h('h1', null, 'Patchbay'),
+        h('p', null, 'Build a controller from modules, run the show from any browser, and feed vMix a live JSON Data Source that ', h('b', null, 'AutoLink'), ' links by itself.'),
+        h('div', { class: 'chip ' + (A.store.kind === 'browser' ? 'warn' : 'ok') }, A.store.kind === 'hosted' ? 'Online — shared with anyone who has the link' : A.store.kind === 'local' ? 'Local server — shared on your network' : 'Saved in this browser only')),
+      h('h2', { class: 'home-h' }, 'Your controllers'), listEl,
+      h('h2', { class: 'home-h' }, 'Start a new controller'),
+      h('div', { class: 'tpl-grid' }, Object.entries(E.TEMPLATES).map(([k, t]) => h('button', { class: 'tpl', onclick: () => createFrom(k) },
+        h('span', { class: 'tpl-name' }, t.name), h('span', { class: 'tpl-desc' }, t.desc)))),
+      h('div', { class: 'home-foot' }, h('button', { class: 'btn ghost sm', onclick: importBackup }, 'Import a backup (.json)…'))));
+    let list = [];
+    try { list = await A.store.list(); } catch (e) { listEl.innerHTML = ''; listEl.append(h('div', { class: 'dim' }, 'Could not load the list: ' + e.message)); return; }
+    listEl.innerHTML = '';
+    if (!list.length) listEl.append(h('div', { class: 'empty' }, 'No controllers yet — pick a starting point below.'));
+    list.sort((a, b) => (b.updated || 0) - (a.updated || 0)).forEach((c) => listEl.append(h('div', { class: 'ctl-card' },
+      h('a', { class: 'ctl-open', href: '?c=' + c.id }, h('span', { class: 'ctl-title' }, c.name || c.id), h('span', { class: 'dim' }, `${c.pages || 1} page${c.pages === 1 ? '' : 's'} · ${c.modules || 0} modules${c.updated ? ' · ' + new Date(c.updated).toLocaleString() : ''}`)),
+      h('div', { class: 'ctl-actions' },
+        h('button', { class: 'btn sm ghost', onclick: () => duplicate(c.id) }, 'Duplicate'),
+        h('button', { class: 'btn sm ghost danger', onclick: async () => { if (confirm(`Delete "${c.name}"? Everyone using its link loses it.`)) { await A.store.remove(c.id); showHome(); } } }, 'Delete')))));
+  }
+  async function createFrom(key, data) {
+    const d = data || E.TEMPLATES[key].make();
+    d.project = E.sanitizeProject(d.project);
+    if (!data) d.project.id = E.uid('c');
+    try { await A.store.create(d.project, d.values || {}); } catch (e) { return toast('Could not create: ' + e.message); }
+    location.search = '?c=' + d.project.id;
+  }
+  async function duplicate(id) {
+    const d = await A.store.load(id);
+    if (!d) return;
+    d.project.id = E.uid('c'); d.project.name += ' (copy)';
+    createFrom(null, d);
+  }
+  function importBackup() {
+    const inp = h('input', { type: 'file', accept: '.json,application/json' });
+    inp.onchange = async () => {
+      try {
+        const d = JSON.parse(await inp.files[0].text());
+        if (!d.project) throw new Error('Not a controller backup');
+        d.project.id = E.uid('c');
+        createFrom(null, d);
+      } catch (e) { toast(e.message); }
+    };
+    inp.click();
+  }
+
+  // ================================================================== TABS / MODE
+  function setTab(t) {
+    if (!A.project) return;
+    A.tab = panels[t] || t === 'control' ? t : 'control';
+    $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === A.tab));
+    document.body.dataset.tab = A.tab;
+    renderTab();
+  }
+  function renderTab() {
+    if (!A.project) return;
+    if (A.tab === 'control') return renderControl();
+    const main = $('#main'); main.innerHTML = '';
+    main.append(panels[A.tab]());
+  }
+  $('#tabs').onclick = (e) => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); };
+  function setMode(m) {
+    A.mode = m;
+    document.body.classList.toggle('mode-edit', m === 'edit'); document.body.classList.toggle('mode-live', m !== 'edit');
+    $$('#modeswitch button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+    if (m !== 'edit') A.sel = null;
+    if (A.tab !== 'control') setTab('control'); else renderControl();
+  }
+  $('#modeswitch').onclick = (e) => { const b = e.target.closest('button'); if (b && A.project) setMode(b.dataset.mode); };
+  document.addEventListener('keydown', (e) => {
+    if (!A.project) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && A.mode === 'edit' && !typing()) { e.preventDefault(); undo(e.shiftKey); return; }
+    if (typing() || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'e' || e.key === 'E') setMode(A.mode === 'edit' ? 'live' : 'edit');
+    if ((e.key === 'Delete' || e.key === 'Backspace') && A.mode === 'edit' && A.sel) { removeModule(A.sel); }
+    if (e.key === 'Escape' && A.sel) { A.sel = null; renderControl(); }
+  });
+
+  // ================================================================== THEME
+  const THEMES = {
+    ablive: { name: 'AB LIVE', accent: '#E3141F', bg: '#06080C', panel: '#0E1117', text: '#F2F2F2', glow: '#2E62B4' },
+    blkmkt: { name: 'BLK MKT', accent: '#F2F2F2', bg: '#000000', panel: '#0D0D0D', text: '#F2F2F2', glow: '' , accentInk: '#000000' },
+    neon: { name: 'Neon', accent: '#B44CFF', bg: '#0A0612', panel: '#140D22', text: '#F4EEFF', glow: '#7B2CFF' },
+    ocean: { name: 'Ocean', accent: '#1EC8E6', bg: '#04121A', panel: '#0A1D28', text: '#EAF7FB', glow: '#0F6C8C', accentInk: '#02161D' },
+    ember: { name: 'Ember', accent: '#FF7A1A', bg: '#0F0A07', panel: '#1A120C', text: '#FFF4EA', glow: '#8C3A0F' },
+    pitch: { name: 'Pitch', accent: '#2BB673', bg: '#06100B', panel: '#0C1A13', text: '#EFFBF4', glow: '#14603A' },
+    light: { name: 'Daylight', accent: '#E3141F', bg: '#EEF0F3', panel: '#FFFFFF', text: '#14161A', glow: '', light: true },
+  };
+  function mix(a, b, t) {
+    const p = (c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+    try { const x = p(a), y = p(b); return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join(''); } catch { return a; }
+  }
+  function applyTheme() {
+    const r = document.documentElement.style;
+    const t = (A.project && A.project.theme) || { preset: 'ablive' };
+    const base = THEMES[t.preset] || THEMES.ablive;
+    const T = { ...base, ...Object.fromEntries(Object.entries(t).filter(([k, v]) => v !== '' && v != null && k !== 'preset')) };
+    const light = !!T.light;
+    const set = (k, v) => r.setProperty(k, v);
+    set('--accent', T.accent); set('--accent-ink', T.accentInk || (light ? '#fff' : (parseInt(T.accent.slice(1, 3), 16) * 0.3 + parseInt(T.accent.slice(3, 5), 16) * 0.59 + parseInt(T.accent.slice(5, 7), 16) * 0.11 > 170 ? '#000' : '#fff')));
+    set('--accent-soft', T.accent + '29');
+    set('--bg', T.bg); set('--panel', T.panel);
+    set('--panel2', mix(T.panel, T.text, light ? 0.03 : 0.04)); set('--raise', mix(T.panel, T.text, light ? 0.06 : 0.08)); set('--field', light ? '#F7F8FA' : mix(T.bg, '#000000', 0.2));
+    set('--line', mix(T.panel, T.text, light ? 0.12 : 0.07)); set('--line2', mix(T.panel, T.text, light ? 0.2 : 0.12)); set('--line3', mix(T.panel, T.text, light ? 0.3 : 0.2));
+    set('--text', T.text); set('--text2', mix(T.text, T.panel, 0.1)); set('--muted', mix(T.text, T.panel, 0.32)); set('--dim', mix(T.text, T.panel, 0.45));
+    set('--glow', T.glow ? T.glow + '47' : 'transparent');
+    set('--r', (t.radius != null && t.radius !== '' ? t.radius : 6) + 'px');
+    set('--row', ({ compact: 36, normal: 44, touch: 56 })[t.density || 'normal'] + 'px');
+    set('--scale', (t.scale || 100) / 100);
+    const fonts = { barlow: ["'Barlow Condensed', 'Arial Narrow', sans-serif", "'Barlow', 'Segoe UI', system-ui, sans-serif"], inter: ["'Inter', system-ui, sans-serif", "'Inter', system-ui, sans-serif"], system: ['system-ui, sans-serif', 'system-ui, sans-serif'], mono: ["'JetBrains Mono', monospace", "'JetBrains Mono', monospace"] };
+    const f = fonts[t.font || 'barlow'] || fonts.barlow;
+    set('--display', f[0]); set('--body', f[1]);
+    document.body.classList.toggle('light', light);
+    document.body.dataset.heads = t.heads || 'bar';
+    $('meta[name=theme-color]') || document.head.append(h('meta', { name: 'theme-color', content: T.bg }));
+  }
+
+  // ================================================================== CONTROL TAB (pages + grid)
+  const curPage = () => A.project.pages.find((p) => p.id === A.page) || A.project.pages[0];
+
+  function renderControl() {
+    const main = $('#main'); main.innerHTML = '';
+    const pg = curPage(); A.page = pg.id;
+    const edit = A.mode === 'edit';
+    const pagebar = h('div', { class: 'pagebar' },
+      h('div', { class: 'pages' }, A.project.pages.map((p, i) => h('div', { class: 'page-tab' + (p.id === pg.id ? ' on' : ''), onclick: () => { A.page = p.id; A.sel = null; renderControl(); }, ondblclick: () => edit && renamePage(p) },
+        h('span', null, p.name),
+        edit && p.id === pg.id ? [
+          i > 0 ? h('button', { class: 'pt-btn', title: 'Move left', onclick: (e) => { e.stopPropagation(); movePage(p, -1); } }, '‹') : null,
+          i < A.project.pages.length - 1 ? h('button', { class: 'pt-btn', title: 'Move right', onclick: (e) => { e.stopPropagation(); movePage(p, 1); } }, '›') : null,
+          h('button', { class: 'pt-btn', title: 'Rename', onclick: (e) => { e.stopPropagation(); renamePage(p); } }, '✎'),
+          A.project.pages.length > 1 ? h('button', { class: 'pt-btn', title: 'Delete page', onclick: (e) => { e.stopPropagation(); if (confirm(`Delete page "${p.name}" and its ${p.modules.length} modules?`)) commit((P) => { P.pages = P.pages.filter((x) => x.id !== p.id); }); } }, '×') : null,
+        ] : null)),
+        edit ? h('button', { class: 'page-add', onclick: addPage }, '+ Page') : null),
+      h('div', { class: 'pagebar-right' },
+        A.project.profiles.length ? h('label', { class: 'profile-pick', title: 'Switches {ROOT} in every folder path — handy when the show moves between machines' }, h('span', null, 'Machine'),
+          h('select', { onchange: (e) => commit((P) => { P.settings.profile = e.target.value; }, { render: 'canvas' }) },
+            A.project.profiles.map((r) => opt(r.id, r.name, r.id === A.project.settings.profile || (!A.project.settings.profile && r === A.project.profiles[0]))))) : null,
+        edit ? h('span', { class: 'dim small' }, 'Drag a header to move · corner to resize · E for live mode') : null));
+    const wrap = h('div', { class: 'builder' + (edit ? ' editing' : '') });
+    if (edit) wrap.append(renderPalette());
+    const canvasWrap = h('div', { class: 'canvas-wrap' }, h('div', { class: 'canvas', id: 'canvas' }));
+    wrap.append(canvasWrap);
+    if (edit) wrap.append(h('aside', { class: 'inspector', id: 'inspector' }));
+    main.append(pagebar, wrap);
+    renderCanvas();
+    if (edit) renderInspector();
+  }
+  function renamePage(p) { const n = prompt('Page name', p.name); if (n && n.trim()) commit((P) => { P.pages.find((x) => x.id === p.id).name = n.trim(); }); }
+  function movePage(p, d) { commit((P) => { const i = P.pages.findIndex((x) => x.id === p.id); const [x] = P.pages.splice(i, 1); P.pages.splice(i + d, 0, x); }); }
+  function addPage() { const id = E.uid('p'); commit((P) => { P.pages.push({ id, name: 'Page ' + (P.pages.length + 1), modules: [] }); }, { render: 'none' }); A.page = id; renderControl(); }
+
+  function renderPalette() {
+    const pal = h('aside', { class: 'palette' }, h('div', { class: 'pal-title' }, 'Add a module'));
+    for (const cat of E.CATEGORIES) {
+      pal.append(h('div', { class: 'pal-cat' }, cat));
+      for (const [type, T] of Object.entries(E.TYPES)) if (T.cat === cat) pal.append(h('button', { class: 'pal-item', title: T.desc, onclick: () => addModule(type) }, h('span', { class: 'pal-ic' }, T.icon), h('span', null, h('b', null, T.name), h('small', null, T.desc))));
+    }
+    return pal;
+  }
+  function addModule(type, at) {
+    const d = E.defaultsFor(type), pg = curPage();
+    const y = at ? at.y : pg.modules.reduce((a, m) => Math.max(a, m.y + m.h), 0);
+    const used = new Set(A.cols.map((c) => c.name));
+    let key = d.cfg.key;
+    if (key) { let n = 2; while ([...used].some((c) => c === key || c.startsWith(key + '_'))) key = `${d.cfg.key}_${n++}`; }
+    const m = { id: E.uid(), type, x: at ? at.x : 0, y, w: d.w, h: d.h, color: '', cfg: { ...d.cfg, key: key || d.cfg.key } };
+    commit((P) => { P.pages.find((p) => p.id === pg.id).modules.push(m); settle(P.pages.find((p) => p.id === pg.id).modules, m.id); }, { render: 'none' });
+    A.sel = m.id; renderControl();
+    setTimeout(() => { const el = document.querySelector(`[data-mod="${m.id}"]`); el && el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }, 30);
+  }
+  function removeModule(id) {
+    commit((P) => { for (const pg of P.pages) pg.modules = pg.modules.filter((m) => m.id !== id); }, { render: 'none' });
+    A.sel = null; renderControl(); toast('Module removed — Ctrl+Z to undo');
+  }
+  function duplicateModule(id) {
+    const m = E.findModule(A.project, id); if (!m) return;
+    const copyM = E.clone(m); copyM.id = E.uid(); copyM.y = m.y + m.h; copyM.cfg.key = (m.cfg.key || 'COPY') + '_2';
+    if (copyM.cfg.rename) copyM.cfg.rename = {};
+    commit((P) => { const pg = P.pages.find((p) => p.modules.some((x) => x.id === id)); pg.modules.push(copyM); settle(pg.modules, copyM.id); }, { render: 'none' });
+    if (A.values[id] !== undefined) setValue(copyM.id, E.clone(A.values[id]));
+    A.sel = copyM.id; renderControl();
+  }
+  // push overlapping modules down so nothing sits on top of anything else
+  function settle(mods, fixedId) {
+    const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const fixed = mods.find((m) => m.id === fixedId);
+    const others = mods.filter((m) => m !== fixed).sort((a, b) => a.y - b.y || a.x - b.x);
+    const placed = fixed ? [fixed] : [];
+    for (const m of others) { m.x = Math.max(0, Math.min(12 - m.w, m.x)); while (placed.some((p) => hit(p, m))) m.y++; placed.push(m); }
+  }
+
+  function renderCanvas() {
+    const cv = $('#canvas'); if (!cv) return;
+    const pg = curPage();
+    cv.innerHTML = '';
+    const ctx = E.makeCtx(A.project, A.values, Date.now());
+    const mods = [...pg.modules].sort((a, b) => a.y - b.y || a.x - b.x);
+    const rows = mods.reduce((a, m) => Math.max(a, m.y + m.h), 0);
+    cv.style.setProperty('--rows', Math.max(rows + (A.mode === 'edit' ? 4 : 0), 1));
+    if (!mods.length) cv.append(h('div', { class: 'canvas-empty' }, A.mode === 'edit' ? 'This page is empty. Pick a module on the left to add it.' : h('span', null, 'This page is empty. Switch to ', h('button', { class: 'linkish', onclick: () => setMode('edit') }, 'Edit'), ' to add modules.')));
+    for (const m of mods) cv.append(moduleCard(m, ctx));
+  }
+  function place(el, m) { el.style.gridColumn = `${m.x + 1} / span ${m.w}`; el.style.gridRow = `${m.y + 1} / span ${m.h}`; el.style.order = m.y * 100 + m.x; }
+
+  function moduleCard(m, ctx) {
+    const T = E.TYPES[m.type], edit = A.mode === 'edit';
+    const card = h('section', { class: `mod t-${m.type}` + (A.sel === m.id ? ' sel' : '') + (m.type === 'heading' ? ' bare' : ''), 'data-mod': m.id });
+    place(card, m);
+    if (m.color) card.style.setProperty('--mod-accent', m.color);
+    const label = m.type === 'heading' ? '' : m.cfg.label || T.name;
+    if (m.type !== 'heading' || edit) {
+      const keys = m.type === 'heading' ? '' : A.cols.filter((c) => c.module === m.id).length;
+      card.append(h('header', { class: 'mod-head', onpointerdown: edit ? (e) => startDrag(e, m, 'move') : null },
+        h('span', { class: 'mod-label' }, edit && m.type === 'heading' ? 'Heading' : label),
+        m.type !== 'heading' && m.cfg.key ? h('span', { class: 'mod-key', title: `${keys} output column${keys === 1 ? '' : 's'}` }, m.cfg.key) : null,
+        edit ? h('span', { class: 'mod-tools' },
+          h('button', { title: 'Settings', onpointerdown: (e) => e.stopPropagation(), onclick: () => { A.sel = m.id; renderControl(); } }, '⚙'),
+          h('button', { title: 'Duplicate', onpointerdown: (e) => e.stopPropagation(), onclick: () => duplicateModule(m.id) }, '⧉'),
+          h('button', { title: 'Delete', onpointerdown: (e) => e.stopPropagation(), onclick: () => removeModule(m.id) }, '×')) : null));
+    }
+    const body = h('div', { class: 'mod-body' });
+    try { body.append(RENDER[m.type](m, val(m), ctx)); } catch (e) { body.append(h('div', { class: 'err' }, 'Module error: ' + e.message)); }
+    card.append(body);
+    if (edit) {
+      card.addEventListener('pointerdown', (e) => { if (A.sel !== m.id && !e.target.closest('input,select,textarea,button')) { A.sel = m.id; $$('.mod.sel').forEach((x) => x.classList.remove('sel')); card.classList.add('sel'); renderInspector(); } });
+      card.append(h('div', { class: 'mod-resize', title: 'Resize', onpointerdown: (e) => startDrag(e, m, 'size') }));
+    }
+    return card;
+  }
+
+  // re-render module bodies after a value change (skips the module being typed in)
+  let refreshQueued = false, refreshSkip = null;
+  function refreshModules(skipId) {
+    refreshSkip = skipId || null;
+    if (refreshQueued) return;
+    refreshQueued = true;
+    requestAnimationFrame(() => {
+      refreshQueued = false;
+      if (A.tab !== 'control') return;
+      const ctx = E.makeCtx(A.project, A.values, Date.now());
+      for (const card of $$('#canvas .mod')) {
+        const id = card.dataset.mod;
+        if (id === refreshSkip || card.contains(document.activeElement) && typing()) continue;
+        const m = E.findModule(A.project, id); if (!m) continue;
+        const body = card.querySelector('.mod-body');
+        const sc = body.scrollTop;
+        body.innerHTML = '';
+        try { body.append(RENDER[m.type](m, val(m), ctx)); } catch (e) { body.append(h('div', { class: 'err' }, e.message)); }
+        body.scrollTop = sc;
+      }
+      if (A.mode === 'edit') renderOutputsPreview();
+    });
+  }
+
+  // ------------------------------------------------------------------ drag / resize
+  function startDrag(e, m, kind) {
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const cv = $('#canvas'), card = e.target.closest('.mod');
+    const rect = cv.getBoundingClientRect(), cs = getComputedStyle(cv);
+    const gap = parseFloat(cs.columnGap) || 12, rowH = parseFloat(cs.getPropertyValue('--row')) || 44;
+    const colW = (rect.width + gap) / 12;
+    // real row tracks (rows grow to fit their content), so map pixels → rows with the actual sizes
+    const tracks = cs.gridTemplateRows.split(' ').map(parseFloat).filter((x) => !isNaN(x));
+    const starts = []; { let y = rect.top + parseFloat(cs.paddingTop || 0); for (const t of tracks) { starts.push(y); y += t + gap; } starts.push(y); }
+    const rowAt = (py) => {
+      for (let i = 0; i < tracks.length; i++) if (py < starts[i] + tracks[i] + gap / 2) return i;
+      return tracks.length + Math.max(0, Math.floor((py - starts[tracks.length]) / (rowH + gap)));
+    };
+    const cr = card.getBoundingClientRect();
+    const start = { x: e.clientX, y: e.clientY, mx: m.x, my: m.y, mw: m.w, mh: m.h, top: cr.top + 4, bottom: cr.bottom - 4 };
+    const live = { ...m };
+    A.sel = m.id; $$('.mod.sel').forEach((x) => x.classList.remove('sel')); card.classList.add('sel', 'dragging');
+    const move = (ev) => {
+      const dx = Math.round((ev.clientX - start.x) / colW), dy = ev.clientY - start.y;
+      if (kind === 'move') { live.x = Math.max(0, Math.min(12 - m.w, start.mx + dx)); live.y = Math.max(0, rowAt(start.top + dy)); }
+      else { live.w = Math.max(1, Math.min(12 - m.x, start.mw + dx)); live.h = Math.max(1, rowAt(start.bottom + dy) - m.y + 1); }
+      place(card, live);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+      card.classList.remove('dragging');
+      if (live.x === m.x && live.y === m.y && live.w === m.w && live.h === m.h) { renderInspector(); return; }
+      commit((P) => { const pg = P.pages.find((p) => p.modules.some((x) => x.id === m.id)); const t = pg.modules.find((x) => x.id === m.id); Object.assign(t, { x: live.x, y: live.y, w: live.w, h: live.h }); settle(pg.modules, m.id); }, { render: 'none' });
+      renderCanvas(); renderInspector();
+    };
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  }
+
+  // ================================================================== LIVE MODULE RENDERERS
+  const optionsOf = (m, ctx) => ctx.options(m);
+  function selectEl(m, ctx, value, onchange, { blank = '—', exclude } = {}) {
+    const opts = optionsOf(m, ctx);
+    const s = h('select', { class: 'inp', onchange: (e) => onchange(e.target.value) }, opt('', blank, !value));
+    let found = false;
+    for (const o of opts) { const used = exclude && exclude.has(o.value) && o.value !== value; s.append(opt(o.value, o.value + (used ? '  (used)' : ''), o.value === value)); if (o.value === value) found = true; }
+    if (value && !found) s.append(opt(value, value + '  (not in list)', true));
+    return s;
+  }
+  function extrasLine(m, ctx, value) {
+    if (!value) return null;
+    const row = ctx.rowFor(m, value), bits = [];
+    for (const x of ctx.extras(m, [row])) if (x.rows[0]) bits.push(x.rows[0]);
+    const img = ctx.imgFor(m, value, row);
+    return bits.length || (m.cfg.imgPath && img) ? h('div', { class: 'extras' }, bits.map((b) => h('span', { class: 'xchip' }, b)), m.cfg.imgPath && img ? h('span', { class: 'path', title: img }, '🖼 ' + img.split(/[\\/]/).pop()) : null) : null;
+  }
+  const stepper = (value, onset, { min = -Infinity, max = Infinity, step = 1 } = {}) => {
+    const clamp = (n) => Math.max(min, Math.min(max, n));
+    return h('div', { class: 'stepper' },
+      h('button', { class: 'st-btn', onclick: () => onset(clamp(E.num(value) - step)) }, '−'),
+      h('input', { class: 'inp st-val', type: 'number', value: String(value), onchange: (e) => onset(clamp(E.num(e.target.value))) }),
+      h('button', { class: 'st-btn', onclick: () => onset(clamp(E.num(value) + step)) }, '+'));
+  };
+
+  const RENDER = {
+    heading(m) {
+      return h('div', { class: 'heading s-' + (m.cfg.style || 'title') }, h('div', { class: 'h-text' }, m.cfg.text), m.cfg.sub ? h('div', { class: 'h-sub' }, m.cfg.sub) : null);
+    },
+    text(m, v) {
+      const c = m.cfg;
+      const inp = c.multiline ? h('textarea', { class: 'inp grow', placeholder: c.placeholder, value: v }) : h('input', { class: 'inp big', placeholder: c.placeholder || 'Type here…', value: v });
+      inp.addEventListener('input', () => setValue(m.id, inp.value, { quiet: true }));
+      const pre = E.lines(c.presets);
+      return h('div', { class: 'col' + (c.multiline ? ' fill' : '') },
+        h('div', { class: 'row' }, inp, v ? h('button', { class: 'icon-x sm', title: 'Clear', onclick: () => setValue(m.id, '') }, '×') : null),
+        pre.length ? h('div', { class: 'presets' }, pre.map((p) => h('button', { class: 'pill-btn' + (p === v ? ' on' : ''), onclick: () => setValue(m.id, p) }, p))) : null);
+    },
+    number(m, v) {
+      const c = m.cfg;
+      return h('div', { class: 'center' }, stepper(v, (n) => setValue(m.id, n), { min: c.min === '' ? -Infinity : E.num(c.min, -Infinity), max: c.max === '' || c.max == null ? Infinity : E.num(c.max, Infinity), step: E.num(c.step, 1) || 1 }));
+    },
+    toggle(m, v) {
+      return h('button', { class: 'toggle-big' + (v ? ' on' : ''), onclick: () => setValue(m.id, !v) }, h('span', { class: 'tg-dot' }), h('span', null, v ? m.cfg.onLabel || 'On' : m.cfg.offLabel || 'Off'));
+    },
+    color(m, v) {
+      const sw = E.lines(m.cfg.swatches);
+      return h('div', { class: 'col' },
+        h('div', { class: 'swatches' }, sw.map((c) => h('button', { class: 'swatch' + (c.toLowerCase() === str(v).toLowerCase() ? ' on' : ''), style: { background: c }, title: c, onclick: () => setValue(m.id, c) }))),
+        h('div', { class: 'row' }, h('input', { type: 'color', class: 'colorpick', value: /^#[0-9a-f]{6}$/i.test(v) ? v : '#000000', oninput: (e) => setValue(m.id, e.target.value.toUpperCase(), { quiet: true }) }),
+          h('input', { class: 'inp mono', value: v, onchange: (e) => setValue(m.id, e.target.value.trim()) })));
+    },
+    select(m, v, ctx) {
+      if (m.cfg.style === 'buttons') {
+        const opts = optionsOf(m, ctx);
+        return h('div', { class: 'col' }, h('div', { class: 'btn-grid' }, opts.map((o) => h('button', { class: 'choice' + (o.value === v ? ' on' : ''), onclick: () => setValue(m.id, o.value === v ? '' : o.value) }, o.value)),
+          !opts.length ? h('span', { class: 'dim small' }, 'No options — set a list in Edit mode') : null), extrasLine(m, ctx, v));
+      }
+      return h('div', { class: 'col' }, selectEl(m, ctx, v, (x) => setValue(m.id, x)), extrasLine(m, ctx, v));
+    },
+    slots(m, v, ctx) {
+      const labels = E.lines(m.cfg.labels);
+      const n = Math.max(1, labels.length), vals = Array.from({ length: n }, (_, i) => str(v[i]));
+      const set = (i, x) => { const nv = vals.slice(); nv[i] = x; setValue(m.id, nv); };
+      return h('div', { class: 'slots' }, vals.map((x, i) => h('div', { class: 'slot' },
+        h('span', { class: 'slot-label' }, labels[i] || `Slot ${i + 1}`),
+        h('div', { class: 'col' }, selectEl(m, ctx, x, (y) => set(i, y)), extrasLine(m, ctx, x)),
+        i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => { const nv = vals.slice(); [nv[i - 1], nv[i]] = [nv[i], nv[i - 1]]; setValue(m.id, nv); } }, '↑') : h('span'))));
+    },
+    versus(m, v, ctx) {
+      const c = m.cfg, set = (patch) => setValue(m.id, { ...v, ...patch });
+      const side = (k, sk, label) => h('div', { class: 'vs-side vs-' + k },
+        h('div', { class: 'vs-label' }, label),
+        selectEl(m, ctx, v[k], (x) => set({ [k]: x }), { exclude: new Set([v[k === 'a' ? 'b' : 'a']]) }),
+        c.scores ? stepper(v[sk], (n) => set({ [sk]: Math.max(0, n) }), { min: 0 }) : null,
+        extrasLine(m, ctx, v[k]));
+      const bo = parseInt(str(c.format).replace(/\D/g, ''), 10) || 0, need = bo ? Math.ceil(bo / 2) : 0;
+      const win = need && E.num(v.sa) >= need ? v.a : need && E.num(v.sb) >= need ? v.b : '';
+      return h('div', { class: 'vs' }, side('a', 'sa', c.nameA || 'Team A'),
+        h('div', { class: 'vs-mid' }, h('div', { class: 'vs-vs' }, 'VS'), c.format ? h('span', { class: 'chip' }, c.format) : null,
+          h('button', { class: 'btn sm', title: 'Swap teams and scores', onclick: () => set({ a: v.b, b: v.a, sa: v.sb, sb: v.sa }) }, '⇄ Swap'),
+          c.scores ? h('button', { class: 'btn sm ghost', onclick: () => set({ sa: 0, sb: 0 }) }, 'Reset scores') : null,
+          win ? h('span', { class: 'tally on' }, win + ' wins') : null),
+        side('b', 'sb', c.nameB || 'Team B'));
+    },
+    veto(m, v, ctx) {
+      const c = m.cfg, seq = ctx.vetoSeq(m), teams = ctx.vetoTeams(m);
+      const rows = seq.map((_, i) => ({ ...((v.rows || [])[i] || {}) }));
+      const set = (i, patch) => { const nr = rows.map((r) => ({ ...r })); nr[i] = { ...nr[i], ...patch }; setValue(m.id, { ...v, rows: nr }); };
+      const used = new Set(rows.map((r) => r.map).filter(Boolean));
+      const sides = E.lines(c.sideOptions);
+      return h('div', { class: 'col' },
+        h('table', { class: 'grid-table veto' },
+          h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, 'Action'), h('th', null, 'Team'), h('th', null, 'Map'), c.sides ? h('th', null, 'Side') : null, c.results ? h('th', null, 'Winner') : null, c.results ? h('th', null, 'Score') : null)),
+          h('tbody', null, seq.map((action, i) => {
+            const r = rows[i], team = r.team || (action === 'DECIDER' ? '' : i % 2 ? 'B' : 'A');
+            const played = action !== 'BAN';
+            return h('tr', { class: 'a-' + action.toLowerCase() },
+              h('td', { class: 'num' }, i + 1), h('td', null, h('span', { class: 'act act-' + action.toLowerCase() }, action)),
+              h('td', null, h('select', { class: 'inp sm', onchange: (e) => set(i, { team: e.target.value || (action === 'DECIDER' ? '' : '-') }) }, opt('A', teams.A, team === 'A'), opt('B', teams.B, team === 'B'), opt('', '—', !team || team === '-'))),
+              h('td', null, selectEl(m, ctx, r.map || '', (x) => set(i, { map: x }), { exclude: used })),
+              c.sides ? h('td', null, played ? h('select', { class: 'inp sm', onchange: (e) => set(i, { side: e.target.value }) }, opt('', '—', !r.side), sides.map((s) => opt(s, s, s === r.side))) : null) : null,
+              c.results ? h('td', null, played ? h('select', { class: 'inp sm', onchange: (e) => set(i, { winner: e.target.value }) }, opt('', '—', !r.winner), opt('A', teams.A, r.winner === 'A'), opt('B', teams.B, r.winner === 'B')) : null) : null,
+              c.results ? h('td', null, played ? h('input', { class: 'inp sm mono', style: { width: '72px' }, placeholder: '13-9', value: r.score || '', onchange: (e) => set(i, { score: e.target.value }) }) : null) : null);
+          }))),
+        h('div', { class: 'row' }, h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear the whole veto?')) setValue(m.id, { rows: [] }); } }, 'Reset veto'),
+          h('span', { class: 'dim small' }, `${teams.A} vs ${teams.B} · ${seq.length} steps`)));
+    },
+    table(m, v, ctx) {
+      const cols = m.cfg.columns || [];
+      const n = Math.max(E.num(m.cfg.rows, 0), (v.rows || []).length);
+      const rows = Array.from({ length: n }, (_, i) => cols.map((_, j) => ((v.rows || [])[i] || [])[j] ?? ''));
+      const save = (nr, quiet) => setValue(m.id, { ...v, rows: nr }, { quiet });
+      const cell = (i, j) => {
+        const c = cols[j], x = rows[i][j];
+        const upd = (val, quiet) => { const nr = rows.map((r) => r.slice()); nr[i][j] = val; save(nr, quiet); };
+        if (c.type === 'toggle') return h('input', { type: 'checkbox', checked: x === true || x === 'TRUE' || x === 'true', onchange: (e) => upd(e.target.checked) });
+        if (c.type === 'list') {
+          const L = ctx.list(c.list), ci = L ? Math.max(0, L.columns.indexOf(c.col)) : 0;
+          return h('select', { class: 'inp sm', onchange: (e) => upd(e.target.value) }, opt('', '—', !x), (L ? L.rows : []).map((r) => str(r[ci])).filter(Boolean).map((o) => opt(o, o, o === str(x))), x && !(L && L.rows.some((r) => str(r[ci]) === str(x))) ? opt(x, x, true) : null);
+        }
+        const inp = h('input', { class: 'inp sm' + (c.type === 'number' ? ' mono num-in' : ''), type: c.type === 'number' ? 'number' : 'text', value: str(x) });
+        inp.addEventListener('input', () => upd(c.type === 'number' && inp.value !== '' ? E.num(inp.value) : inp.value, true));
+        if (c.type === 'number') inp.addEventListener('keydown', (e) => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') setTimeout(() => inp.dispatchEvent(new Event('input')), 0); });
+        return inp;
+      };
+      return h('div', { class: 'col' },
+        h('div', { class: 'table-scroll' }, h('table', { class: 'grid-table' },
+          h('thead', null, h('tr', null, h('th', null, '#'), cols.map((c) => h('th', null, c.name)), h('th'))),
+          h('tbody', null, rows.map((r, i) => h('tr', null, h('td', { class: 'num' }, i + 1), cols.map((_, j) => h('td', null, cell(i, j))),
+            h('td', null, h('button', { class: 'icon-x sm', title: 'Delete row', onclick: () => save(rows.filter((_, k) => k !== i)) }, '×'))))))),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn sm', onclick: () => save([...rows, cols.map(() => '')]) }, '+ Row'),
+          h('button', { class: 'btn sm ghost', onclick: () => pasteRows(cols.length, (data) => save(data.map((r) => cols.map((c, j) => (c.type === 'number' && r[j] !== '' && r[j] != null ? E.num(r[j]) : str(r[j])))))) }, 'Paste from sheet'),
+          h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear every cell?')) save([]); } }, 'Clear'),
+          m.cfg.sortBy ? h('span', { class: 'dim small' }, `vMix gets it sorted by ${m.cfg.sortBy}`) : null));
+    },
+    ticker(m, v) {
+      const items = (v.items || []).map((x) => ({ ...x }));
+      const save = (it, quiet) => setValue(m.id, { ...v, items: it }, { quiet });
+      const joined = items.filter((x) => x.on && str(x.t).trim()).map((x) => x.t.trim()).join(str(m.cfg.sep));
+      return h('div', { class: 'col' },
+        h('div', { class: 'ticker-items' }, items.map((it, i) => h('div', { class: 'tk-item' + (it.on ? '' : ' off') },
+          h('input', { type: 'checkbox', checked: it.on, title: 'Show this item', onchange: (e) => { items[i].on = e.target.checked; save(items); } }),
+          h('input', { class: 'inp sm', value: it.t, oninput: (e) => { items[i].t = e.target.value; save(items, true); } }),
+          i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => { [items[i - 1], items[i]] = [items[i], items[i - 1]]; save(items); } }, '↑') : h('span'),
+          h('button', { class: 'icon-x sm', title: 'Delete', onclick: () => save(items.filter((_, k) => k !== i)) }, '×')))),
+        h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => save([...items, { t: '', on: true }]) }, '+ Item')),
+        h('div', { class: 'ticker-preview', title: joined }, joined || h('span', { class: 'dim' }, 'Nothing on the ticker')));
+    },
+    rotator(m, v, ctx) {
+      const all = optionsOf(m, ctx), off = new Set((v.off || []).map(String));
+      const items = ctx.rotItems(m, v), cur = ctx.rotIndex(m, v), now = Date.now();
+      const go = (idx, running = v.running) => setValue(m.id, { ...v, index: idx, running, startedAt: running ? now : 0 });
+      return h('div', { class: 'col' },
+        h('div', { class: 'rot-now' }, h('span', { class: 'rot-cur', 'data-tick': m.id, 'data-kind': 'rot' }, items[cur] ? items[cur].value : '—'),
+          h('div', { class: 'rot-bar' }, h('span', { class: 'rot-fill', 'data-tick': m.id, 'data-kind': 'rotbar' }))),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn sm', onclick: () => go(cur - 1) }, '◀'),
+          h('button', { class: 'btn sm ' + (v.running ? '' : 'primary'), onclick: () => go(cur, !v.running) }, v.running ? '❚❚ Pause' : '▶ Auto'),
+          h('button', { class: 'btn sm', onclick: () => go(cur + 1) }, '▶'),
+          h('span', { class: 'dim small' }, `every ${E.num(m.cfg.interval, 10)}s · ${items.length}/${all.length} on`)),
+        h('div', { class: 'rot-list' }, all.map((o) => {
+          const on = !off.has(o.value), idx = items.findIndex((x) => x.value === o.value);
+          return h('div', { class: 'rot-item' + (idx === cur && on ? ' cur' : '') + (on ? '' : ' off') },
+            h('input', { type: 'checkbox', checked: on, onchange: (e) => { const s = new Set(off); e.target.checked ? s.delete(o.value) : s.add(o.value); setValue(m.id, { ...v, off: [...s], index: 0, startedAt: v.running ? now : 0 }); } }),
+            h('button', { class: 'linkish', disabled: !on, onclick: () => go(idx) }, o.value));
+        })));
+    },
+    timer(m, v, ctx) {
+      const c = m.cfg, now = Date.now();
+      const disp = h('div', { class: 'timer-disp', 'data-tick': m.id, 'data-kind': 'timer' }, ctx.timerText(m, v));
+      if (c.mode === 'clock') return h('div', { class: 'center col' }, disp, c.tz ? h('span', { class: 'dim small' }, c.tz) : null);
+      const el = ctx.timerElapsed(v);
+      const adj = (ms) => setValue(m.id, { ...v, acc: Math.max(0, E.num(v.acc) + (c.mode === 'countdown' ? -ms : ms)) });
+      return h('div', { class: 'col center' }, disp,
+        h('div', { class: 'row wrap center' },
+          h('button', { class: 'btn ' + (v.running ? '' : 'primary'), onclick: () => setValue(m.id, v.running ? { running: false, startedAt: 0, acc: el } : { running: true, startedAt: now, acc: E.num(v.acc) }) }, v.running ? '❚❚ Pause' : '▶ Start'),
+          h('button', { class: 'btn', onclick: () => setValue(m.id, { running: v.running, startedAt: v.running ? now : 0, acc: 0 }) }, '↺ Reset')),
+        h('div', { class: 'row wrap center' }, [['−1m', -60000], ['−10s', -10000], ['+10s', 10000], ['+1m', 60000]].map(([l, ms]) => h('button', { class: 'pill-btn', onclick: () => adj(ms) }, l))));
+    },
+    template(m, v, ctx) {
+      const col = A.cols.find((c) => c.module === m.id);
+      const rows = col ? col.rows : [];
+      return h('div', { class: 'tpl-out' }, rows.map((r, i) => h('div', { class: 'tpl-row' }, h('span', { class: 'num' }, i + 1), h('span', null, r || h('span', { class: 'dim' }, '(empty)')))),
+        A.mode === 'edit' ? null : null);
+    },
+  };
+
+  function pasteRows(ncols, done) {
+    const ta = h('textarea', { class: 'inp mono', rows: 10, placeholder: 'Copy cells in Google Sheets or Excel and paste them here' });
+    const close = modal('Paste from a spreadsheet', h('div', { class: 'col' }, ta,
+      h('div', { class: 'row end' }, h('button', { class: 'btn primary', onclick: () => { done(parseGrid(ta.value).map((r) => r.slice(0, ncols))); close(); } }, 'Replace rows'))));
+    setTimeout(() => ta.focus(), 30);
+  }
+  function parseGrid(text) {
+    text = str(text).replace(/\r/g, '');
+    const tab = text.includes('\t');
+    if (tab) return text.split('\n').filter((l) => l.length).map((l) => l.split('\t'));
+    const rows = []; let row = [], cell = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) { if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') q = false; else cell += ch; }
+      else if (ch === '"') q = true; else if (ch === ',') { row.push(cell); cell = ''; } else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; } else cell += ch;
+    }
+    if (cell || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+  }
+
+  // live ticking (timers, rotators) + feed push while something is running
+  setInterval(() => {
+    if (!A.project) return;
+    const now = Date.now();
+    if (A.tab === 'control') {
+      const ctx = E.makeCtx(A.project, A.values, now);
+      for (const el of $$('[data-tick]')) {
+        const m = E.findModule(A.project, el.dataset.tick); if (!m) continue;
+        const v = val(m);
+        if (el.dataset.kind === 'timer') el.textContent = ctx.timerText(m, v);
+        else if (el.dataset.kind === 'rot') { const it = ctx.rotItems(m, v)[ctx.rotIndex(m, v)]; const t = it ? it.value : '—'; if (el.textContent !== t) { el.textContent = t; refreshModules(); } }
+        else if (el.dataset.kind === 'rotbar') { const per = Math.max(1, E.num(m.cfg.interval, 10)) * 1000; el.style.width = v.running && v.startedAt ? (((now - v.startedAt) % per) / per) * 100 + '%' : '0%'; }
+      }
+    }
+  }, 250);
+  setInterval(() => { if (A.project && E.needsTick(A.project, A.values)) { rebuildCols(); A.store.pushFeed(A.project, A.values).catch(() => {}); } }, 1000);
+
+  // ================================================================== INSPECTOR
+  function renderInspector() {
+    const box = $('#inspector'); if (!box) return;
+    box.innerHTML = '';
+    const m = A.sel && E.findModule(A.project, A.sel);
+    if (!m) {
+      box.append(h('div', { class: 'insp-empty' }, h('h3', null, 'Nothing selected'), h('p', { class: 'dim' }, 'Click a module to change its settings, or add one from the left.'),
+        h('h4', null, 'This page outputs'), h('div', { id: 'outs-preview' })));
+      renderOutputsPreview();
+      return;
+    }
+    const T = E.TYPES[m.type];
+    const upd = (fn, rerender = true) => { commit((P) => fn(E.findModule(P, m.id)), { render: 'none' }); renderCanvas(); if (rerender) renderInspector(); else renderOutputsPreview(); };
+    box.append(h('div', { class: 'insp-head' }, h('span', { class: 'pal-ic' }, T.icon), h('div', null, h('b', null, T.name), h('div', { class: 'dim small' }, T.desc)),
+      h('button', { class: 'icon-x', title: 'Close', onclick: () => { A.sel = null; renderControl(); } }, '×')));
+    const form = h('div', { class: 'insp-form' });
+    let lastGroup = '';
+    for (const f of T.fields) {
+      if (f.when && !f.when(m.cfg)) continue;
+      if (f.group && f.group !== lastGroup) { form.append(h('div', { class: 'insp-group' }, f.group)); lastGroup = f.group; }
+      form.append(field(m, f, upd));
+    }
+    form.append(h('div', { class: 'insp-group' }, 'Layout'),
+      h('div', { class: 'row wrap insp-layout' },
+        h('label', { class: 'fld sm' }, h('span', null, 'Width'), h('input', { class: 'inp', type: 'number', min: 1, max: 12, value: m.w, onchange: (e) => upd((x) => { x.w = Math.max(1, Math.min(12, E.num(e.target.value, x.w))); x.x = Math.min(x.x, 12 - x.w); }) })),
+        h('label', { class: 'fld sm' }, h('span', null, 'Height'), h('input', { class: 'inp', type: 'number', min: 1, value: m.h, onchange: (e) => upd((x) => { x.h = Math.max(1, E.num(e.target.value, x.h)); }) })),
+        h('label', { class: 'fld sm' }, h('span', null, 'Accent'), h('div', { class: 'row' }, h('input', { type: 'color', class: 'colorpick', value: m.color || '#E3141F', oninput: (e) => later('mc', () => upd((x) => { x.color = e.target.value; }, false), 120) }),
+          m.color ? h('button', { class: 'icon-x sm', title: 'Use theme accent', onclick: () => upd((x) => { x.color = ''; }) }, '×') : null))),
+      A.project.pages.length > 1 ? h('label', { class: 'fld' }, h('span', null, 'Move to page'), h('select', { class: 'inp', onchange: (e) => { const to = e.target.value; commit((P) => { const from = P.pages.find((p) => p.modules.some((x) => x.id === m.id)); const mm = from.modules.find((x) => x.id === m.id); from.modules = from.modules.filter((x) => x.id !== m.id); const dest = P.pages.find((p) => p.id === to); mm.y = dest.modules.reduce((a, x) => Math.max(a, x.y + x.h), 0); dest.modules.push(mm); }, { render: 'none' }); A.page = to; renderControl(); } },
+        A.project.pages.map((p) => opt(p.id, p.name, p.modules.some((x) => x.id === m.id)))) ) : null);
+    if (m.type !== 'heading') form.append(h('div', { class: 'insp-group' }, 'Output columns → vMix'), h('p', { class: 'dim small' }, 'Rename a column to match your GT field names. Leave blank to use the automatic name.'), h('div', { id: 'outs-preview', 'data-mod': m.id }));
+    form.append(h('div', { class: 'row insp-actions' }, h('button', { class: 'btn sm', onclick: () => duplicateModule(m.id) }, '⧉ Duplicate'), h('button', { class: 'btn sm ghost danger', onclick: () => removeModule(m.id) }, 'Delete')));
+    box.append(form);
+    renderOutputsPreview();
+  }
+
+  function renderOutputsPreview() {
+    const box = $('#outs-preview'); if (!box) return;
+    const modId = box.dataset.mod;
+    const cols = modId ? A.cols.filter((c) => c.module === modId) : A.cols.filter((c) => curPage().modules.some((m) => m.id === c.module));
+    if (box.contains(document.activeElement)) return;
+    box.innerHTML = '';
+    if (!cols.length) { box.append(h('div', { class: 'dim small' }, 'No output yet.')); return; }
+    for (const c of cols) {
+      const m = E.findModule(A.project, c.module);
+      const auto = (() => { const k = str(m.cfg.key).trim(); return [k, c.f].filter(Boolean).join('_') || E.keyify(m.cfg.label) || 'FIELD'; })();
+      const renamed = m.cfg.rename && m.cfg.rename[c.f || '_'];
+      box.append(h('div', { class: 'out-row' + (c.dup ? ' dup' : '') },
+        modId ? h('input', { class: 'inp sm mono', value: renamed || '', placeholder: auto, title: 'Column name in the vMix feed', onchange: (e) => commit((P) => { const mm = E.findModule(P, m.id); mm.cfg.rename = { ...(mm.cfg.rename || {}), [c.f || '_']: e.target.value.trim() }; if (!e.target.value.trim()) delete mm.cfg.rename[c.f || '_']; E.renameRefs(P, c.name, e.target.value.trim() || auto); }, { render: 'canvas' }) })
+          : h('span', { class: 'mono out-name' }, c.name),
+        h('span', { class: 'kind k-' + c.kind }, c.kind === 'image' ? 'img' : c.kind),
+        h('span', { class: 'out-val', title: c.rows.join('\n') }, c.rows.length > 1 ? `${c.rows.length} rows · ` : '', c.rows[0] || h('i', { class: 'dim' }, 'empty')),
+        c.dup ? h('span', { class: 'warn-t', title: 'Another module already uses this name' }, 'duplicate') : null));
+    }
+  }
+
+  function field(m, f, upd) {
+    const c = m.cfg, v = c[f.k];
+    const wrap = (inner, cls = '') => h('label', { class: 'fld ' + cls }, h('span', null, f.label), inner);
+    const listOf = () => A.project.lists.find((l) => l.id === c[f.of || 'list']);
+    switch (f.t) {
+      case 'text': {
+        const i = h('input', { class: 'inp' + (f.mono ? ' mono' : ''), value: str(v), placeholder: f.placeholder || '' });
+        i.addEventListener('input', () => { const x = f.upper ? i.value.toUpperCase().replace(/[^A-Z0-9_ ]/g, '') : i.value; if (f.upper && x !== i.value) { const p = i.selectionStart; i.value = x; i.setSelectionRange(p, p); } later('fld', () => upd((mm) => { mm.cfg[f.k] = x; }, false), 200); });
+        return wrap(i);
+      }
+      case 'textarea': {
+        const i = h('textarea', { class: 'inp' + (f.mono ? ' mono' : ''), rows: 4, value: str(v) });
+        i.addEventListener('input', () => later('fld', () => upd((mm) => { mm.cfg[f.k] = i.value; }, false), 250));
+        return wrap(i);
+      }
+      case 'number': return wrap(h('input', { class: 'inp', type: 'number', value: v === '' || v == null ? '' : v, onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value === '' ? '' : E.num(e.target.value); }) }));
+      case 'bool': return h('label', { class: 'fld check' }, h('input', { type: 'checkbox', checked: !!v, onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.checked; }) }), h('span', null, f.label));
+      case 'select': return wrap(h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, f.options.map(([k, l]) => opt(k, l, k === v))));
+      case 'list': return wrap(h('div', { class: 'row' }, h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; const L = A.project.lists.find((l) => l.id === e.target.value); mm.cfg.col = L ? L.columns[0] : ''; mm.cfg.extra = []; mm.cfg.imgCol = ''; mm.cfg.filterCol = ''; }) },
+        opt('', A.project.lists.length ? '— choose a list —' : '— no lists yet —', !v), A.project.lists.map((l) => opt(l.id, `${l.name} (${l.rows.length})`, l.id === v))),
+        h('button', { class: 'btn sm ghost', type: 'button', onclick: (e) => { e.preventDefault(); setTab('lists'); } }, 'Edit lists')));
+      case 'listcol': { const L = listOf(); return wrap(h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, f.blank ? opt('', f.blank, !v) : null, (L ? L.columns : []).map((col) => opt(col, col, col === v)))); }
+      case 'listcols': {
+        const L = listOf(); if (!L) return h('span');
+        const cur = new Set(v || []);
+        return wrap(h('div', { class: 'checks' }, L.columns.filter((x) => x !== c.col).map((col) => h('label', { class: 'check-pill' + (cur.has(col) ? ' on' : '') }, h('input', { type: 'checkbox', checked: cur.has(col), onchange: (e) => upd((mm) => { const s = new Set(mm.cfg[f.k] || []); e.target.checked ? s.add(col) : s.delete(col); mm.cfg[f.k] = L.columns.filter((x) => s.has(x)); }) }), col)),
+          L.columns.length < 2 ? h('span', { class: 'dim small' }, 'The list has no other columns') : null));
+      }
+      case 'path': return wrap(h('div', { class: 'row' }, h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, opt('', f.blank || '—', !v), A.project.paths.map((p) => opt(p.id, p.name, p.id === v))),
+        h('button', { class: 'btn sm ghost', type: 'button', onclick: (e) => { e.preventDefault(); setTab('lists'); } }, 'Folders')));
+      case 'module': {
+        const mods = E.allModules(A.project).filter((x) => x.id !== m.id && x.type !== 'heading' && (!f.types || f.types.includes(x.type)));
+        return wrap(h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, opt('', f.blank || '—', !v), mods.map((x) => opt(x.id, `${x.cfg.label || E.TYPES[x.type].name} (${x.cfg.key || x.type})`, x.id === v))));
+      }
+      case 'tablecol': return wrap(h('select', { class: 'inp', onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value; }) }, opt('', f.blank, !v), (c.columns || []).map((x) => opt(x.name, x.name, x.name === v))));
+      case 'columns': return columnsEditor(m, upd);
+      default: return h('span');
+    }
+  }
+
+  function columnsEditor(m, upd) {
+    const cols = m.cfg.columns || [];
+    const set = (fn) => upd((mm) => { mm.cfg.columns = E.clone(mm.cfg.columns || []); fn(mm.cfg.columns); });
+    return h('div', { class: 'fld' }, h('span', null, 'Columns'),
+      h('div', { class: 'cols-ed' }, cols.map((c, i) => h('div', { class: 'col-ed' },
+        h('div', { class: 'row' },
+          h('input', { class: 'inp sm', value: c.name, onchange: (e) => set((C) => { const old = C[i].name; C[i].name = e.target.value.trim() || old; }) }),
+          h('select', { class: 'inp sm', onchange: (e) => set((C) => { C[i].type = e.target.value; }) }, [['text', 'Text'], ['number', 'Number'], ['toggle', 'Tick box'], ['list', 'From a list']].map(([k, l]) => opt(k, l, k === (c.type || 'text')))),
+          i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: (e) => { e.preventDefault(); set((C) => { [C[i - 1], C[i]] = [C[i], C[i - 1]]; }); } }, '↑') : null,
+          h('button', { class: 'icon-x sm', title: 'Remove column', onclick: (e) => { e.preventDefault(); set((C) => C.splice(i, 1)); } }, '×')),
+        c.type === 'list' ? h('div', { class: 'row' },
+          h('select', { class: 'inp sm', onchange: (e) => set((C) => { C[i].list = e.target.value; const L = A.project.lists.find((l) => l.id === e.target.value); C[i].col = L ? L.columns[0] : ''; C[i].extra = []; }) }, opt('', '— list —', !c.list), A.project.lists.map((l) => opt(l.id, l.name, l.id === c.list))),
+          (() => { const L = A.project.lists.find((l) => l.id === c.list); return L ? h('select', { class: 'inp sm', onchange: (e) => set((C) => { C[i].col = e.target.value; }) }, L.columns.map((x) => opt(x, x, x === c.col))) : null; })()) : null,
+        c.type === 'list' && c.list ? (() => { const L = A.project.lists.find((l) => l.id === c.list); const cur = new Set(c.extra || []); return L && L.columns.length > 1 ? h('div', { class: 'checks' }, h('span', { class: 'dim small' }, 'also output'), L.columns.filter((x) => x !== c.col).map((x) => h('label', { class: 'check-pill' + (cur.has(x) ? ' on' : '') }, h('input', { type: 'checkbox', checked: cur.has(x), onchange: (e) => set((C) => { const s = new Set(C[i].extra || []); e.target.checked ? s.add(x) : s.delete(x); C[i].extra = [...s]; }) }), x))) : null; })() : null,
+        h('div', { class: 'row' }, h('span', { class: 'dim small' }, 'Image folder'), h('select', { class: 'inp sm', onchange: (e) => set((C) => { C[i].imgPath = e.target.value; }) }, opt('', '— none —', !c.imgPath), A.project.paths.map((p) => opt(p.id, p.name, p.id === c.imgPath)))),
+        c.type === 'toggle' ? h('div', { class: 'row' }, h('input', { class: 'inp sm', placeholder: 'On text (TRUE)', value: c.on || '', onchange: (e) => set((C) => { C[i].on = e.target.value; }) }), h('input', { class: 'inp sm', placeholder: 'Off text (FALSE)', value: c.off || '', onchange: (e) => set((C) => { C[i].off = e.target.value; }) })) : null)),
+      h('button', { class: 'btn sm', onclick: (e) => { e.preventDefault(); set((C) => C.push({ name: 'Column ' + (C.length + 1), type: 'text' })); } }, '+ Column')));
+  }
+
+  // ================================================================== expose to panels.js
+  window.App = { A, E, h, opt, $, $$, toast, modal, copy, download, later, commit, setValue, setTab, setMode, renderTab, renderControl, applyTheme, THEMES, panels, parseGrid, showHome, createFrom, importBackup, rebuildCols, typing, addModuleRaw: null };
+  window.addEventListener('DOMContentLoaded', () => {});
+  setTimeout(boot, 0);
+})();

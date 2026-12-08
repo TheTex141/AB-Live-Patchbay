@@ -1,0 +1,108 @@
+/* node test/run.js — engine + brain checks (no dependencies) */
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const E = require('../public/engine.js');
+const B = require('../public/brain.js');
+
+let n = 0;
+const t = (name, fn) => { fn(); n++; console.log('  ✓', name); };
+
+const tpl = (k) => { const d = E.TEMPLATES[k].make(); return { p: E.sanitizeProject(JSON.parse(JSON.stringify(d.project))), v: d.values }; };
+
+t('every template builds a feed', () => {
+  for (const k of Object.keys(E.TEMPLATES)) {
+    const { p, v } = tpl(k);
+    const out = E.buildOutput(p, v);
+    assert(Array.isArray(out) && out.length >= 1);
+    const keys = Object.keys(out[0]);
+    for (const row of out) assert.deepStrictEqual(Object.keys(row), keys, 'every row has every column');
+  }
+});
+
+t('esports: names, extras, images, veto', () => {
+  const { p, v } = tpl('esports');
+  const c = Object.fromEntries(E.buildColumns(p, v, 0).map((x) => [x.name, x.rows]));
+  assert.deepStrictEqual(c.TALENT, ['Caster One', 'Host Person', 'Caster Two']);
+  assert.strictEqual(c.TALENT_SOCIAL[1], '@hostperson');
+  assert.strictEqual(c.MATCH_A_LOGO[0], 'D:\\Show\\Datalink\\Logos\\Team Alpha.png');
+  assert.strictEqual(c.MATCH_SCORE[0], '1 - 0');
+  assert.strictEqual(c.VETO_TEXT[2], 'Team Alpha PICK');
+  assert.strictEqual(c.VETO_IMAGE[2], 'D:\\Show\\Datalink\\Maps\\AncientPICK.png');
+  assert.deepStrictEqual(c.VETO_PLAYED_MAP, ['Ancient', 'Nuke', 'Inferno']);
+  assert.strictEqual(c.MATCH_TITLE[0], 'TEAM ALPHA VS TEAM BRAVO');
+  assert.deepStrictEqual(c.GROUP_POS, ['1st', '2nd', '2nd', '4th']);
+});
+
+t('machine profile switches {ROOT}', () => {
+  const { p, v } = tpl('esports');
+  p.settings.profile = p.profiles[1].id;
+  const c = Object.fromEntries(E.buildColumns(p, v, 0).map((x) => [x.name, x.rows]));
+  assert(c.MATCH_A_LOGO[0].startsWith('E:\\WORK\\Show\\Datalink\\Logos\\'));
+});
+
+t('rename + duplicate names', () => {
+  const { p, v } = tpl('esports');
+  const talent = E.allModules(p).find((m) => m.cfg.key === 'TALENT');
+  talent.cfg.rename = { _: 'Caster', SOCIAL: 'DAY' };
+  const names = E.buildColumns(p, v).map((x) => x.name);
+  assert(names.includes('Caster'));
+  assert(names.includes('DAY_2'), 'duplicate gets _2');
+});
+
+t('timer + rotator follow the clock', () => {
+  const p = E.newProject('x');
+  const tm = { id: 'tm', type: 'timer', x: 0, y: 0, w: 4, h: 3, cfg: { ...E.TYPES.timer.cfg, duration: 60 } };
+  const rt = { id: 'rt', type: 'rotator', x: 0, y: 3, w: 4, h: 3, cfg: { ...E.TYPES.rotator.cfg, interval: 10 } };
+  p.pages[0].modules.push(tm, rt);
+  const v = { tm: { running: true, startedAt: 1000, acc: 0 }, rt: { index: 0, running: true, startedAt: 1000, off: [] } };
+  const c = Object.fromEntries(E.buildColumns(p, v, 1000 + 25000).map((x) => [x.name, x.rows]));
+  assert.strictEqual(c.TIMER[0], '0:35');
+  assert.strictEqual(c.SPONSOR[0], 'Sponsor 3');
+  assert(E.needsTick(p, v));
+});
+
+t('brain uses AutoLink rules on a real vMix project', () => {
+  const titles = B.parsePreset(fs.readFileSync(path.join(__dirname, 'fixtures/leaderboard.vmix'), 'utf8'));
+  assert.strictEqual(titles[0].fields.length, 31);
+  const { p, v } = tpl('leaderboard');
+  const a = B.analyse(titles[0].fields, E.buildColumns(p, v));
+  const pos3 = a.rows.find((r) => r.field === 'Pos 3.Text');
+  assert.strictEqual(pos3.col, 'LB_POS'); assert.strictEqual(pos3.row, 3);
+  const time = a.rows.find((r) => r.field === 'TIME 1.Text');
+  assert(!time.linked, 'TIME has no column yet');
+});
+
+t('brain: rename fixes a field, suggestions understand home/away & casters', () => {
+  const { p, v } = tpl('esports');
+  const cols = E.buildColumns(p, v);
+  const f = B.parseFieldText('Home Team\nAway Logo.Source\nCaster 2');
+  const a = B.analyse(f, cols);
+  assert.strictEqual(a.rows[0].suggestions[0].col, 'MATCH_A_NAME');
+  assert.strictEqual(a.rows[1].suggestions[0].col, 'MATCH_B_LOGO');
+  assert.strictEqual(a.rows[2].suggestions[0].col, 'TALENT');
+  E.allModules(p).find((m) => m.cfg.key === 'TALENT').cfg.rename = { _: B.renameTarget('Caster 2.Text') };
+  const b = B.analyse(f, E.buildColumns(p, v));
+  assert.strictEqual(b.rows[2].value, 'Host Person');
+});
+
+t('brain: plan modules from fields, AutoLink export shape', () => {
+  const plan = B.planModules(B.parseFieldText('PLAYER 1\nPLAYER 2\nTIME 1\nTIME 2\nHeadline\nLogo.Source'));
+  assert.strictEqual(plan[0].type, 'table'); assert.strictEqual(plan[0].rows, 2);
+  assert.strictEqual(plan.length, 3);
+  const { p, v } = tpl('esports');
+  const x = B.autolinkExport([{ name: 'T', fields: B.parseFieldText('TALENT 1') }], E.buildColumns(p, v), {});
+  assert.strictEqual(x.app, 'AB LIVE AutoLink');
+  assert.deepStrictEqual(x.maps.T.map['TALENT 1.Text'], { src: 'cell', table: 'data', col: 'TALENT', row: 1, auto: true });
+});
+
+t('sanitize survives Firebase-style objects for arrays', () => {
+  const { p } = tpl('esports');
+  const fb = JSON.parse(JSON.stringify(p));
+  fb.pages = Object.assign({}, fb.pages);
+  const s = E.sanitizeProject(fb);
+  assert(Array.isArray(s.pages) && s.pages.length === 3);
+});
+
+console.log(`\n  ${n} passed\n`);
