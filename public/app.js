@@ -77,11 +77,14 @@
       async saveProject(p) { await ok(await fetch(url(p.id), { method: 'PATCH', keepalive: true, body: JSON.stringify({ project: JSON.stringify(p), meta: meta(p) }) })); },
       async saveValues(id, patch) { const b = {}; for (const [k, v] of Object.entries(patch)) b[k] = v === undefined ? null : JSON.stringify(v); await ok(await fetch(url(id, 'values'), { method: 'PATCH', keepalive: true, body: JSON.stringify(b) })); },
       async pushFeed(p, values) {
-        if (A.stale) return;   // a newer Patchbay is writing this feed — don't overwrite it
+        if (A.stale || A.binned) return;   // a newer Patchbay is writing this feed, or it's in the bin
         const cols = E.buildColumns(p, values);
         await fetch(url(p.id), { method: 'PATCH', body: JSON.stringify({ engine: E.VERSION, table: JSON.stringify(E.buildTable(p, values, Date.now(), cols)), data: JSON.stringify(E.buildData(p, values, Date.now(), cols)), output: E.buildOutput(p, values, Date.now(), cols) }) });
       },
-      async remove(id) { await fetch(url(id), { method: 'DELETE' }); },
+      // Delete = move to the bin (kept 30 days). Forever = really gone.
+      async remove(id) { await ok(await fetch(url(id, 'meta'), { method: 'PATCH', body: JSON.stringify({ deleted: Date.now() }) })); },
+      async restore(id) { await ok(await fetch(url(id, 'meta'), { method: 'PATCH', body: JSON.stringify({ deleted: null, updated: Date.now() }) })); },
+      async purge(id) { await fetch(url(id), { method: 'DELETE' }); },
       subscribe(id, onProject, onValues, onState) {
         const es1 = new EventSource(url(id, 'project')), es2 = new EventSource(url(id, 'values')), es3 = new EventSource(url(id, 'engine'));
         es3.addEventListener('put', (e) => { const d = JSON.parse(e.data); if (d.path === '/' && Number(d.data) > E.VERSION) outdated(); });
@@ -111,6 +114,8 @@
       saveValues: (id, patch) => send('api/c/' + id + '/values', 'PATCH', { values: patch }),
       pushFeed: async () => {},
       remove: (id) => fetch('api/c/' + id, { method: 'DELETE' }),
+      restore: (id) => fetch('api/c/' + id + '?restore=1', { method: 'POST' }),
+      purge: (id) => fetch('api/c/' + id + '?forever=1', { method: 'DELETE' }),
       subscribe(id, onProject, onValues, onState) {
         const es = new EventSource('api/c/' + id + '/events');
         es.onmessage = (e) => { const d = JSON.parse(e.data); if (d.project) onProject(d.project); if (d.values) onValues(d.values, !!d.merge); };
@@ -229,6 +234,7 @@
     let d = null;
     try { d = await A.store.load(id); } catch (e) { toast(e.message); }
     if (!d || !d.project) { toast('That controller was not found'); history.replaceState(null, '', location.pathname); return showHome(); }
+    A.binned = false;
     A.id = id; A.project = E.sanitizeProject(d.project); A.values = d.values || {}; A.hist = []; A.fut = [];
     A.page = A.project.pages[0].id; A.sel = null;
     document.body.classList.remove('home');
@@ -239,6 +245,7 @@
     A.unsub = A.store.subscribe(id, onRemoteProject, onRemoteValues, (ok) => { A.online = ok; if (!ok) setSync(false, 'Reconnecting…'); else setSync(true); });
     setTab(params().get('tab') || 'control');
     feedSoon();
+    if (A.store.restore) A.store.list().then((l) => { const me = l.find((c) => c.id === id); if (me && me.deleted) { const b = $('#banner'); b.hidden = false; b.innerHTML = ''; b.append('This controller is in the bin, so it isn’t updating its vMix feed. ', h('button', { class: 'btn sm primary', onclick: async () => { await A.store.restore(id); A.binned = false; b.hidden = true; feedSoon(); toast('Restored'); } }, 'Restore')); A.binned = true; } }).catch(() => {});
   }
   function onRemoteProject(p) {
     if (p === null && A.id) {   // deleted somewhere else: stop, so this tab doesn't bring parts of it back
@@ -290,12 +297,28 @@
     let list = [];
     try { list = await A.store.list(); } catch (e) { listEl.innerHTML = ''; listEl.append(h('div', { class: 'dim' }, 'Could not load the list: ' + e.message)); return; }
     listEl.innerHTML = '';
-    if (!list.length) listEl.append(h('div', { class: 'empty' }, 'No controllers yet — pick a starting point below.'));
-    list.sort((a, b) => (b.updated || 0) - (a.updated || 0)).forEach((c) => listEl.append(h('div', { class: 'ctl-card' },
+    const DAY = 86400000, soft = !!A.store.restore;
+    // the bin: anything deleted over 30 days ago goes for good
+    for (const c of list) if (c.deleted && Date.now() - c.deleted > 30 * DAY) { A.store.purge(c.id).catch(() => {}); c.gone = true; }
+    const live = list.filter((c) => !c.deleted && c.name), bin = list.filter((c) => c.deleted && !c.gone && c.name);
+    if (!live.length) listEl.append(h('div', { class: 'empty' }, 'No controllers yet — pick a starting point below.'));
+    live.sort((a, b) => (b.updated || 0) - (a.updated || 0)).forEach((c) => listEl.append(h('div', { class: 'ctl-card' },
       h('a', { class: 'ctl-open', href: '?c=' + c.id }, h('span', { class: 'ctl-title' }, c.name || c.id), h('span', { class: 'dim' }, `${c.pages || 1} page${c.pages === 1 ? '' : 's'} · ${c.modules || 0} modules${c.updated ? ' · ' + new Date(c.updated).toLocaleString() : ''}`)),
       h('div', { class: 'ctl-actions' },
         h('button', { class: 'btn sm ghost', onclick: () => duplicate(c.id) }, 'Duplicate'),
-        h('button', { class: 'btn sm ghost danger', onclick: async () => { if (confirm(`Delete "${c.name}"? Everyone using its link loses it.`)) { await A.store.remove(c.id); showHome(); } } }, 'Delete')))));
+        h('button', { class: 'btn sm ghost danger', onclick: async () => {
+          if (!confirm(soft ? `Move "${c.name}" to the bin? You can restore it for 30 days.` : `Delete "${c.name}"? Everyone using its link loses it.`)) return;
+          await A.store.remove(c.id); showHome();
+          if (soft) toast(`"${c.name}" moved to the bin`, async () => { await A.store.restore(c.id); showHome(); });
+        } }, 'Delete')))));
+    if (bin.length) {
+      listEl.append(h('h3', { class: 'bin-h' }, 'Bin', h('span', { class: 'dim small' }, ' · restorable for 30 days')));
+      bin.sort((a, b) => b.deleted - a.deleted).forEach((c) => listEl.append(h('div', { class: 'ctl-card binned' },
+        h('div', { class: 'ctl-open' }, h('span', { class: 'ctl-title' }, c.name), h('span', { class: 'dim' }, `Deleted ${new Date(c.deleted).toLocaleString()} · ${Math.max(0, 30 - Math.floor((Date.now() - c.deleted) / DAY))} days left`)),
+        h('div', { class: 'ctl-actions' },
+          h('button', { class: 'btn sm', onclick: async () => { await A.store.restore(c.id); toast(`"${c.name}" restored`); showHome(); } }, 'Restore'),
+          h('button', { class: 'btn sm ghost danger', onclick: async () => { if (confirm(`Delete "${c.name}" forever? This can't be undone.`)) { await A.store.purge(c.id); showHome(); } } }, 'Delete forever')))));
+    }
   }
   async function createFrom(key, data) {
     const d = data || E.TEMPLATES[key].make();

@@ -67,7 +67,7 @@ function readBody(req) {
     req.on('end', () => { try { resolve(JSON.parse(buf || '{}')); } catch (e) { reject(e); } });
   });
 }
-const meta = (d) => ({ id: d.project.id, name: d.project.name, updated: d.updated || 0, pages: d.project.pages.length, modules: d.project.pages.reduce((a, p) => a + p.modules.length, 0) });
+const meta = (d) => ({ id: d.project.id, name: d.project.name, deleted: d.deleted || 0, updated: d.updated || 0, pages: d.project.pages.length, modules: d.project.pages.reduce((a, p) => a + p.modules.length, 0) });
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -114,8 +114,14 @@ const server = http.createServer(async (req, res) => {
         persist(id); return json(res, { ok: true });
       }
       if (req.method === 'DELETE' && !sub) {
-        ctl.delete(id); try { fs.unlinkSync(path.join(STORE, id + '.json')); } catch { /* */ }
+        // ?forever=1 really deletes; otherwise it goes to the bin (restorable)
+        if (url.searchParams.get('forever') || !d) { ctl.delete(id); try { fs.unlinkSync(path.join(STORE, id + '.json')); } catch { /* */ } }
+        else { d.deleted = Date.now(); persist(id); }
         return json(res, { ok: true });
+      }
+      if (req.method === 'POST' && sub === '' && url.searchParams.get('restore')) {
+        if (!d) return json(res, { error: 'not found' }, 404);
+        delete d.deleted; d.updated = Date.now(); persist(id); return json(res, { ok: true });
       }
       if (!d) return json(res, { error: 'not found' }, 404);
       if (req.method === 'PUT' && sub === '/project') {

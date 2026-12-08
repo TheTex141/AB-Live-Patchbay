@@ -356,3 +356,5 @@ body[data-heads=filled] .mod-key { color: inherit; border-color: currentColor; o
 #toast { display: flex; align-items: center; gap: 12px; }
 .toast-undo { background: none; border: 1px solid var(--line3); color: var(--text); border-radius: var(--r); padding: 3px 10px; font-weight: 700; cursor: pointer; pointer-events: auto; }
 #toast.show { pointer-events: auto; }
+.bin-h { margin: 18px 0 4px; font-size: .95rem; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
+.ctl-card.binned { opacity: .7; border-style: dashed; }

@@ -11,7 +11,22 @@
       ".read": true,
       "$controller": {
         ".write": true,
-        ".validate": "$controller.matches(/^[A-Za-z0-9_-]+$/)"
+        ".validate": "$controller.matches(/^[A-Za-z0-9_-]+$/)",
+        "table": {
+          ".validate": "newData.parent().child('project').exists()"
+        },
+        "output": {
+          ".validate": "newData.parent().child('project').exists()"
+        },
+        "data": {
+          ".validate": "newData.parent().child('project').exists()"
+        },
+        "engine": {
+          ".validate": "newData.parent().child('project').exists()"
+        },
+        "values": {
+          ".validate": "newData.parent().child('project').exists()"
+        }
       }
     }
   }
