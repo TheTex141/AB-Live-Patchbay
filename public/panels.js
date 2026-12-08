@@ -42,7 +42,7 @@
           L.columns.length > 1 ? h('button', { class: 'icon-x sm', title: 'Delete column', onclick: () => { if (confirm(`Delete column "${c}"?`)) upd((l) => { l.columns.splice(j, 1); l.rows.forEach((r) => r.splice(j, 1)); }); } }, '×') : null))),
           h('th', null, h('button', { class: 'btn sm ghost', onclick: () => upd((l) => { l.columns.push('Column ' + (l.columns.length + 1)); l.rows.forEach((r) => r.push('')); }) }, '+ Col')))),
         h('tbody', null, L.rows.map((r, i) => h('tr', null, h('td', { class: 'num' }, i + 1),
-          L.columns.map((_, j) => h('td', null, h('input', { class: 'inp sm', value: str(r[j]), oninput: (e) => { const v = e.target.value; later('cell', () => upd((l) => { l.rows[i][j] = v; }, false), 300); } }))),
+          L.columns.map((_, j) => h('td', null, h('input', { class: 'inp sm', value: str(r[j]), oninput: (e) => { const v = e.target.value; later(`cell:${L.id}:${i}:${j}`, () => upd((l) => { l.rows[i][j] = v; }, false), 300); } }))),
           h('td', null, h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => i && upd((l) => { [l.rows[i - 1], l.rows[i]] = [l.rows[i], l.rows[i - 1]]; }) }, '↑'), h('button', { class: 'icon-x sm', title: 'Delete row', onclick: () => upd((l) => { l.rows.splice(i, 1); }) }, '×'))))))),
       h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => upd((l) => { l.rows.push(l.columns.map(() => '')); }) }, '+ Row'), h('span', { class: 'dim small' }, `${L.rows.length} rows · ${L.columns.length} columns`)));
   }
@@ -317,7 +317,7 @@
     const set = (patch) => commit((p) => { p.theme = { ...p.theme, ...patch }; }, { render: 'all' });
     const base = THEMES[t.preset] || THEMES.ablive;
     const colorFld = (k, label) => h('label', { class: 'fld sm' }, h('span', null, label), h('div', { class: 'row' },
-      h('input', { type: 'color', class: 'colorpick', value: t[k] || base[k], oninput: (e) => later('th', () => set({ [k]: e.target.value }), 120) }),
+      h('input', { type: 'color', class: 'colorpick', value: t[k] || base[k], oninput: (e) => later('th:' + k, () => set({ [k]: e.target.value }), 120) }),
       t[k] ? h('button', { class: 'icon-x sm', title: 'Back to preset', onclick: () => set({ [k]: '' }) }, '×') : null));
     const seg = (k, label, opts, def) => h('div', { class: 'fld' }, h('span', null, label), h('div', { class: 'seg' }, opts.map(([v, l]) => h('button', { class: (t[k] || def) === v ? 'on' : '', onclick: () => set({ [k]: v }) }, l))));
     return h('div', { class: 'panel' },

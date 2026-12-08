@@ -39,8 +39,15 @@
   $('#modal').addEventListener('pointerdown', (e) => { if (e.target.id === 'modal') $('#modal').hidden = true; });
   async function copy(text) { try { await navigator.clipboard.writeText(text); toast('Copied'); } catch { const t = h('textarea', { value: text }); document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); toast('Copied'); } }
   function download(name, text, type = 'application/json') { const a = h('a', { href: URL.createObjectURL(new Blob([text], { type })), download: name }); document.body.append(a); a.click(); a.remove(); }
-  const keyed = new Map();
-  function later(key, fn, ms) { clearTimeout(keyed.get(key)); keyed.set(key, setTimeout(() => { keyed.delete(key); fn(); }, ms)); }
+  const keyed = new Map();   // key → { t: timer, fn }
+  function later(key, fn, ms) {
+    const old = keyed.get(key); if (old) clearTimeout(old.t);
+    keyed.set(key, { fn, t: setTimeout(() => { keyed.delete(key); fn(); }, ms) });
+  }
+  // run every waiting save now (page hidden, closed or reloaded) so nothing typed is lost
+  function flushAll() { for (const [k, x] of [...keyed]) { clearTimeout(x.t); keyed.delete(k); try { x.fn(); } catch { /* */ } } }
+  window.addEventListener('pagehide', flushAll);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushAll(); });
   const typing = () => { const a = document.activeElement; return a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable); };
 
   // ================================================================== STORAGE / SYNC
@@ -67,8 +74,8 @@
         const vals = {}; for (const [k, s] of Object.entries(values || {})) vals[k] = JSON.stringify(s);
         await ok(await fetch(url(project.id), { method: 'PUT', body: JSON.stringify({ project: JSON.stringify(project), values: vals, meta: meta(project) }) }));
       },
-      async saveProject(p) { await ok(await fetch(url(p.id), { method: 'PATCH', body: JSON.stringify({ project: JSON.stringify(p), meta: meta(p) }) })); },
-      async saveValues(id, patch) { const b = {}; for (const [k, v] of Object.entries(patch)) b[k] = v === undefined ? null : JSON.stringify(v); await ok(await fetch(url(id, 'values'), { method: 'PATCH', body: JSON.stringify(b) })); },
+      async saveProject(p) { await ok(await fetch(url(p.id), { method: 'PATCH', keepalive: true, body: JSON.stringify({ project: JSON.stringify(p), meta: meta(p) }) })); },
+      async saveValues(id, patch) { const b = {}; for (const [k, v] of Object.entries(patch)) b[k] = v === undefined ? null : JSON.stringify(v); await ok(await fetch(url(id, 'values'), { method: 'PATCH', keepalive: true, body: JSON.stringify(b) })); },
       async pushFeed(p, values) {
         const cols = E.buildColumns(p, values);
         await fetch(url(p.id), { method: 'PATCH', body: JSON.stringify({ table: JSON.stringify(E.buildTable(p, values, Date.now(), cols)), data: JSON.stringify(E.buildData(p, values, Date.now(), cols)), output: E.buildOutput(p, values, Date.now(), cols) }) });
@@ -76,7 +83,7 @@
       async remove(id) { await fetch(url(id), { method: 'DELETE' }); },
       subscribe(id, onProject, onValues, onState) {
         const es1 = new EventSource(url(id, 'project')), es2 = new EventSource(url(id, 'values'));
-        es1.addEventListener('put', (e) => { const d = JSON.parse(e.data); if (d.path === '/' && d.data) onProject(parse(d.data)); });
+        es1.addEventListener('put', (e) => { const d = JSON.parse(e.data); if (d.path === '/') onProject(d.data ? parse(d.data) : null); });
         const val = (e, merge) => {
           const d = JSON.parse(e.data);
           if (d.path === '/') { const o = {}; for (const [k, s] of Object.entries(d.data || {})) o[k] = parse(s); onValues(o, merge || false); }
@@ -91,7 +98,7 @@
   }
   function serverStore() {
     const j = async (r) => { if (!r.ok) throw new Error(await r.text()); return r.json(); };
-    const send = (u, method, body) => fetch(u, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(j);
+    const send = (u, method, body) => fetch(u, { method, keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(j);
     return {
       kind: 'local', label: 'Local server',
       async probe() { const i = await j(await fetch('api/info')); this.info = i; },
@@ -158,7 +165,7 @@
   const panels = {};   // filled by panels.js
 
   function rebuildCols() { A.cols = E.buildColumns(A.project, A.values, Date.now()); }
-  function feedSoon() { later('feed', () => A.store.pushFeed(A.project, A.values).catch(() => {}), 120); }
+  function feedSoon() { later('feed', () => { if (A.project) A.store.pushFeed(A.project, A.values).catch(() => {}); }, 120); }
 
   // project (config) change
   function commit(mutate, { render = 'all', history = true } = {}) {
@@ -225,6 +232,12 @@
     feedSoon();
   }
   function onRemoteProject(p) {
+    if (p === null && A.id) {   // deleted somewhere else: stop, so this tab doesn't bring parts of it back
+      const gone = A.project ? A.project.name : 'This controller';
+      if (A.unsub) { A.unsub(); A.unsub = null; }
+      A.project = null; history.replaceState(null, '', location.pathname); showHome(); toast(`${gone} was deleted`);
+      return;
+    }
     if (!p || Date.now() - A.localProjectAt < 1500) return;
     const s = JSON.stringify(E.sanitizeProject(p));
     if (s === JSON.stringify(A.project)) return;
@@ -562,12 +575,13 @@
     const img = ctx.imgFor(m, value, row);
     return bits.length || (m.cfg.imgPath && img) ? h('div', { class: 'extras' }, bits.map((b) => h('span', { class: 'xchip' }, b)), m.cfg.imgPath && img ? h('span', { class: 'path', title: img }, '🖼 ' + img.split(/[\\/]/).pop()) : null) : null;
   }
-  const stepper = (value, onset, { min = -Infinity, max = Infinity, step = 1 } = {}) => {
+  // `get` returns the value now (not when the card was drawn), so quick clicks never undo each other
+  const stepper = (get, onset, { min = -Infinity, max = Infinity, step = 1 } = {}) => {
     const clamp = (n) => Math.max(min, Math.min(max, n));
     return h('div', { class: 'stepper' },
-      h('button', { class: 'st-btn', onclick: () => onset(clamp(E.num(value) - step)) }, '−'),
-      h('input', { class: 'inp st-val', type: 'number', value: String(value), onchange: (e) => onset(clamp(E.num(e.target.value))) }),
-      h('button', { class: 'st-btn', onclick: () => onset(clamp(E.num(value) + step)) }, '+'));
+      h('button', { class: 'st-btn', onclick: () => onset(clamp(E.num(get()) - step)) }, '−'),
+      h('input', { class: 'inp st-val', type: 'number', value: String(get()), onchange: (e) => onset(clamp(E.num(e.target.value))) }),
+      h('button', { class: 'st-btn', onclick: () => onset(clamp(E.num(get()) + step)) }, '+'));
   };
 
   // ---- Matches ⇄ Match panel: the match on air in a Matches module mirrors into a Match (A vs B) panel
@@ -611,10 +625,10 @@
     },
     number(m, v) {
       const c = m.cfg;
-      return h('div', { class: 'center' }, stepper(v, (n) => setValue(m.id, n), { min: c.min === '' ? -Infinity : E.num(c.min, -Infinity), max: c.max === '' || c.max == null ? Infinity : E.num(c.max, Infinity), step: E.num(c.step, 1) || 1 }));
+      return h('div', { class: 'center' }, stepper(() => val(m), (n) => setValue(m.id, n), { min: c.min === '' ? -Infinity : E.num(c.min, -Infinity), max: c.max === '' || c.max == null ? Infinity : E.num(c.max, Infinity), step: E.num(c.step, 1) || 1 }));
     },
     toggle(m, v) {
-      return h('button', { class: 'toggle-big' + (v ? ' on' : ''), onclick: () => setValue(m.id, !v) }, h('span', { class: 'tg-dot' }), h('span', null, v ? m.cfg.onLabel || 'On' : m.cfg.offLabel || 'Off'));
+      return h('button', { class: 'toggle-big' + (v ? ' on' : ''), onclick: () => setValue(m.id, !val(m)) }, h('span', { class: 'tg-dot' }), h('span', null, v ? m.cfg.onLabel || 'On' : m.cfg.offLabel || 'Off'));
     },
     color(m, v) {
       const sw = E.lines(m.cfg.swatches);
@@ -626,7 +640,7 @@
     select(m, v, ctx) {
       if (m.cfg.style === 'buttons') {
         const opts = optionsOf(m, ctx);
-        return h('div', { class: 'col' }, h('div', { class: 'btn-grid' }, opts.map((o) => h('button', { class: 'choice' + (o.value === v ? ' on' : ''), onclick: () => setValue(m.id, o.value === v ? '' : o.value) }, o.value)),
+        return h('div', { class: 'col' }, h('div', { class: 'btn-grid' }, opts.map((o) => h('button', { class: 'choice' + (o.value === v ? ' on' : ''), onclick: () => setValue(m.id, o.value === val(m) ? '' : o.value) }, o.value)),
           !opts.length ? h('span', { class: 'dim small' }, 'No options — set a list in Edit mode') : null), extrasLine(m, ctx, v));
       }
       return h('div', { class: 'col' }, selectEl(m, ctx, v, (x) => setValue(m.id, x)), extrasLine(m, ctx, v));
@@ -634,24 +648,25 @@
     slots(m, v, ctx) {
       const labels = E.lines(m.cfg.labels);
       const n = Math.max(1, labels.length), vals = Array.from({ length: n }, (_, i) => str(v[i]));
-      const set = (i, x) => { const nv = vals.slice(); nv[i] = x; setValue(m.id, nv); };
+      const now = () => { const cv = val(m); return Array.from({ length: n }, (_, i) => str(cv[i])); };
+      const set = (i, x) => { const nv = now(); nv[i] = x; setValue(m.id, nv); };
       return h('div', { class: 'slots' }, vals.map((x, i) => h('div', { class: 'slot' },
         h('span', { class: 'slot-label' }, labels[i] || `Slot ${i + 1}`),
         h('div', { class: 'col' }, selectEl(m, ctx, x, (y) => set(i, y)), extrasLine(m, ctx, x)),
-        i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => { const nv = vals.slice(); [nv[i - 1], nv[i]] = [nv[i], nv[i - 1]]; setValue(m.id, nv); } }, '↑') : h('span'))));
+        i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => { const nv = now(); [nv[i - 1], nv[i]] = [nv[i], nv[i - 1]]; setValue(m.id, nv); } }, '↑') : h('span'))));
     },
     versus(m, v, ctx) {
-      const c = m.cfg, set = (patch) => { const nv = { ...v, ...patch }; setValue(m.id, nv); pullFromVersus(m, nv); };
+      const c = m.cfg, set = (patch) => { const nv = { ...val(m), ...patch }; setValue(m.id, nv); pullFromVersus(m, nv); };
       const side = (k, sk, label) => h('div', { class: 'vs-side vs-' + k },
         h('div', { class: 'vs-label' }, label),
         selectEl(m, ctx, v[k], (x) => set({ [k]: x }), { exclude: new Set([v[k === 'a' ? 'b' : 'a']]) }),
-        c.scores ? stepper(v[sk], (n) => set({ [sk]: Math.max(0, n) }), { min: 0 }) : null,
+        c.scores ? stepper(() => val(m)[sk], (n) => set({ [sk]: Math.max(0, n) }), { min: 0 }) : null,
         extrasLine(m, ctx, v[k]));
       const bo = parseInt(str(c.format).replace(/\D/g, ''), 10) || 0, need = bo ? Math.ceil(bo / 2) : 0;
       const win = need && E.num(v.sa) >= need ? v.a : need && E.num(v.sb) >= need ? v.b : '';
       return h('div', { class: 'vs' }, side('a', 'sa', c.nameA || 'Team A'),
         h('div', { class: 'vs-mid' }, h('div', { class: 'vs-vs' }, 'VS'), c.format ? h('span', { class: 'chip' }, c.format) : null,
-          h('button', { class: 'btn sm', title: 'Swap teams and scores', onclick: () => set({ a: v.b, b: v.a, sa: v.sb, sb: v.sa }) }, '⇄ Swap'),
+          h('button', { class: 'btn sm', title: 'Swap teams and scores', onclick: () => { const cv = val(m); set({ a: cv.b, b: cv.a, sa: cv.sb, sb: cv.sa }); } }, '⇄ Swap'),
           c.scores ? h('button', { class: 'btn sm ghost', onclick: () => set({ sa: 0, sb: 0 }) }, 'Reset scores') : null,
           win ? h('span', { class: 'tally on' }, win + ' wins') : null),
         side('b', 'sb', c.nameB || 'Team B'));
@@ -659,23 +674,28 @@
     matches(m, v, ctx) {
       const c = m.cfg, M = ctx.matchRows(m, v), names = E.lines(c.labels);
       const rows = M.map((_, i) => ({ ...((v.rows || [])[i] || {}) }));
-      const save = (nr, patch = {}, quiet) => setValue(m.id, { ...v, rows: nr, ...patch }, { quiet });
+      // everything below works from the value as it is at click time
+      const fresh = () => {
+        const cv = val(m), n = (cv.rows || []).length || Math.max(E.num(c.count, 0), 1);
+        return { cv, rows: Array.from({ length: n }, (_, i) => ({ ...((cv.rows || [])[i] || {}) })) };
+      };
+      const save = (nr, patch = {}, quiet) => setValue(m.id, { ...val(m), rows: nr, ...patch }, { quiet });
       const target = linkedVersus(m);
       const set = (i, patch, quiet) => {
-        const nr = rows.map((r) => ({ ...r })); nr[i] = { ...nr[i], ...patch };
+        const { cv, rows: nr } = fresh(); nr[i] = { ...nr[i], ...patch };
         if (patch.status === 'Live') { save(nr, { live: i }); pushToVersus(m, nr[i]); return; }   // Live = put it on air
         save(nr, {}, quiet);
-        if (i === E.num(v.live) && ('a' in patch || 'b' in patch || 'sa' in patch || 'sb' in patch)) pushToVersus(m, nr[i]);
+        if (i === E.num(cv.live) && ('a' in patch || 'b' in patch || 'sa' in patch || 'sb' in patch)) pushToVersus(m, nr[i]);
       };
       const onAir = (i) => {
-        const nr = rows.map((r) => ({ ...r }));
+        const { rows: nr } = fresh();
         if (c.status && !nr[i].status) nr[i].status = 'Live';
         save(nr, { live: i }); pushToVersus(m, nr[i]);
       };
-      const mini = (val, onset) => h('div', { class: 'mini-step' },
-        h('button', { onclick: () => onset(Math.max(0, E.num(val) - 1)) }, '−'),
-        h('span', { class: 'ms-val' }, E.num(val)),
-        h('button', { onclick: () => onset(E.num(val) + 1) }, '+'));
+      const mini = (i, key) => h('div', { class: 'mini-step' },
+        h('button', { onclick: () => set(i, { [key]: Math.max(0, E.num(fresh().rows[i][key]) - 1) }) }, '−'),
+        h('span', { class: 'ms-val' }, E.num(rows[i][key])),
+        h('button', { onclick: () => set(i, { [key]: E.num(fresh().rows[i][key]) + 1 }) }, '+'));
       const team = (i, k, r, side) => h('div', { class: 'mt-team mt-' + side },
         selectEl(m, ctx, r[k] || '', (x) => set(i, { [k]: x }), { exclude: new Set([r[k === 'a' ? 'b' : 'a']]) }),
         extrasLine(m, ctx, r[k]));
@@ -686,17 +706,17 @@
             h('span', { class: 'mt-label' }, names[i] || `Match ${i + 1}`),
             c.times ? h('input', { class: 'inp sm mono mt-time', placeholder: 'time', value: r.time || '', oninput: (e) => set(i, { time: e.target.value }, true) }) : null),
           team(i, 'a', r, 'a'),
-          c.scores ? mini(r.sa, (n) => set(i, { sa: n })) : null,
+          c.scores ? mini(i, 'sa') : null,
           h('span', { class: 'mt-vs' }, mr.winner ? '✓' : 'vs'),
-          c.scores ? mini(r.sb, (n) => set(i, { sb: n })) : null,
+          c.scores ? mini(i, 'sb') : null,
           team(i, 'b', r, 'b'),
           h('div', { class: 'mt-ctl' },
             c.status ? h('div', { class: 'seg sm' }, ['Upcoming', 'Live', 'Final'].map((st) => h('button', { class: mr.status === st ? 'on' : '', onclick: () => set(i, { status: st }) }, st))) : null,
             h('button', { class: 'btn xs ' + (live ? 'primary' : 'ghost'), title: 'Make this the match on air (the LIVE_ columns)', onclick: () => onAir(i) }, live ? '● On air' : 'Put on air'),
-            h('button', { class: 'icon-x sm', title: 'Swap teams', onclick: () => set(i, { a: r.b || '', b: r.a || '', sa: r.sb || 0, sb: r.sa || 0 }) }, '⇄'),
+            h('button', { class: 'icon-x sm', title: 'Swap teams', onclick: () => { const x = fresh().rows[i]; set(i, { a: x.b || '', b: x.a || '', sa: x.sb || 0, sb: x.sa || 0 }); } }, '⇄'),
             M.length > 1 ? h('button', { class: 'icon-x sm', title: 'Delete match', onclick: () => {
-              const before = E.clone(v);
-              save(rows.filter((_, k) => k !== i), { live: Math.max(0, Math.min(v.live > i ? v.live - 1 : v.live, M.length - 2)) });
+              const { cv, rows: nr } = fresh(), before = E.clone(cv), L = E.num(cv.live);
+              save(nr.filter((_, k) => k !== i), { live: Math.max(0, Math.min(L > i ? L - 1 : L, nr.length - 2)) });
               toast(`${names[i] || 'Match ' + (i + 1)} deleted`, () => setValue(m.id, before));
             } }, '×') : null));
       }));
@@ -710,16 +730,16 @@
       }
       return h('div', { class: 'col' }, list,
         h('div', { class: 'row wrap' },
-          h('button', { class: 'btn sm', onclick: () => save([...rows, {}]) }, '+ Match'),
+          h('button', { class: 'btn sm', onclick: () => save([...fresh().rows, {}]) }, '+ Match'),
           target ? h('span', { class: 'chip on', title: 'Put on air or Live copies the teams and scores to this panel, and score changes go both ways' }, '⇄ On air → ' + (target.cfg.label || 'Match')) : null,
-          h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear every score and status?')) save(rows.map((r) => ({ a: r.a, b: r.b, time: r.time }))); } }, 'Reset scores'),
+          h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear every score and status?')) save(fresh().rows.map((r) => ({ a: r.a, b: r.b, time: r.time }))); } }, 'Reset scores'),
           c.standings ? h('span', { class: 'dim small' }, `Table counts ${c.status ? 'matches marked Final' : 'finished series'} · win ${E.num(c.winPts, 3)} / draw ${E.num(c.drawPts, 1)} / loss ${E.num(c.lossPts, 0)}`) : null),
         table);
     },
     veto(m, v, ctx) {
       const c = m.cfg, seq = ctx.vetoSeq(m), teams = ctx.vetoTeams(m);
       const rows = seq.map((_, i) => ({ ...((v.rows || [])[i] || {}) }));
-      const set = (i, patch) => { const nr = rows.map((r) => ({ ...r })); nr[i] = { ...nr[i], ...patch }; setValue(m.id, { ...v, rows: nr }); };
+      const set = (i, patch) => { const cv = val(m); const nr = seq.map((_, k) => ({ ...((cv.rows || [])[k] || {}) })); nr[i] = { ...nr[i], ...patch }; setValue(m.id, { ...cv, rows: nr }); };
       const used = new Set(rows.map((r) => r.map).filter(Boolean));
       const sides = E.lines(c.sideOptions);
       return h('div', { class: 'col' },
@@ -743,10 +763,11 @@
       const cols = m.cfg.columns || [];
       const n = (v.rows || []).length || E.num(m.cfg.rows, 0);
       const rows = Array.from({ length: n }, (_, i) => cols.map((_, j) => ((v.rows || [])[i] || [])[j] ?? ''));
-      const save = (nr, quiet) => setValue(m.id, { ...v, rows: nr }, { quiet });
+      const fresh = () => { const cv = val(m), k = (cv.rows || []).length || E.num(m.cfg.rows, 0); return Array.from({ length: k }, (_, i) => cols.map((_, j) => ((cv.rows || [])[i] || [])[j] ?? '')); };
+      const save = (nr, quiet) => setValue(m.id, { ...val(m), rows: nr }, { quiet });
       const cell = (i, j) => {
         const c = cols[j], x = rows[i][j];
-        const upd = (val, quiet) => { const nr = rows.map((r) => r.slice()); nr[i][j] = val; save(nr, quiet); };
+        const upd = (nv, quiet) => { const nr = fresh(); nr[i][j] = nv; save(nr, quiet); };
         if (c.type === 'toggle') return h('input', { type: 'checkbox', checked: x === true || x === 'TRUE' || x === 'true', onchange: (e) => upd(e.target.checked) });
         if (c.type === 'list') {
           const L = ctx.list(c.list), ci = L ? Math.max(0, L.columns.indexOf(c.col)) : 0;
@@ -761,48 +782,53 @@
         h('div', { class: 'table-scroll' }, h('table', { class: 'grid-table' },
           h('thead', null, h('tr', null, h('th', null, '#'), cols.map((c) => h('th', null, c.name)), h('th'))),
           h('tbody', null, rows.map((r, i) => h('tr', null, h('td', { class: 'num' }, i + 1), cols.map((_, j) => h('td', null, cell(i, j))),
-            h('td', null, h('button', { class: 'icon-x sm', title: 'Delete row', onclick: () => { const before = E.clone(v); save(rows.filter((_, k) => k !== i)); toast(`Row ${i + 1} deleted`, () => setValue(m.id, before)); } }, '×'))))))),
+            h('td', null, h('button', { class: 'icon-x sm', title: 'Delete row', onclick: () => { const before = E.clone(val(m)); save(fresh().filter((_, k) => k !== i)); toast(`Row ${i + 1} deleted`, () => setValue(m.id, before)); } }, '×'))))))),
         h('div', { class: 'row' },
-          h('button', { class: 'btn sm', onclick: () => save([...rows, cols.map(() => '')]) }, '+ Row'),
+          h('button', { class: 'btn sm', onclick: () => save([...fresh(), cols.map(() => '')]) }, '+ Row'),
           h('button', { class: 'btn sm ghost', onclick: () => pasteRows(cols.length, (data) => save(data.map((r) => cols.map((c, j) => (c.type === 'number' && r[j] !== '' && r[j] != null ? E.num(r[j]) : str(r[j])))))) }, 'Paste from sheet'),
           h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear every cell?')) save([]); } }, 'Clear'),
           m.cfg.sortBy ? h('span', { class: 'dim small' }, `vMix gets it sorted by ${m.cfg.sortBy}`) : null));
     },
     ticker(m, v) {
       const items = (v.items || []).map((x) => ({ ...x }));
-      const save = (it, quiet) => setValue(m.id, { ...v, items: it }, { quiet });
+      const fresh = () => (val(m).items || []).map((x) => ({ ...x }));
+      const save = (it, quiet) => setValue(m.id, { ...val(m), items: it }, { quiet });
+      const edit = (fn, quiet) => { const it = fresh(); fn(it); save(it, quiet); };
       const joined = items.filter((x) => x.on && str(x.t).trim()).map((x) => x.t.trim()).join(str(m.cfg.sep));
       return h('div', { class: 'col' },
         h('div', { class: 'ticker-items' }, items.map((it, i) => h('div', { class: 'tk-item' + (it.on ? '' : ' off') },
-          h('input', { type: 'checkbox', checked: it.on, title: 'Show this item', onchange: (e) => { items[i].on = e.target.checked; save(items); } }),
-          h('input', { class: 'inp sm', value: it.t, oninput: (e) => { items[i].t = e.target.value; save(items, true); } }),
-          i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => { [items[i - 1], items[i]] = [items[i], items[i - 1]]; save(items); } }, '↑') : h('span'),
-          h('button', { class: 'icon-x sm', title: 'Delete', onclick: () => save(items.filter((_, k) => k !== i)) }, '×')))),
-        h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => save([...items, { t: '', on: true }]) }, '+ Item')),
+          h('input', { type: 'checkbox', checked: it.on, title: 'Show this item', onchange: (e) => edit((x) => { x[i].on = e.target.checked; }) }),
+          h('input', { class: 'inp sm', value: it.t, oninput: (e) => edit((x) => { x[i].t = e.target.value; }, true) }),
+          i > 0 ? h('button', { class: 'icon-x sm', title: 'Move up', onclick: () => edit((x) => { [x[i - 1], x[i]] = [x[i], x[i - 1]]; }) }, '↑') : h('span'),
+          h('button', { class: 'icon-x sm', title: 'Delete', onclick: () => edit((x) => { x.splice(i, 1); }) }, '×')))),
+        h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => edit((x) => { x.push({ t: '', on: true }); }) }, '+ Item')),
         h('div', { class: 'ticker-preview', title: joined }, joined || h('span', { class: 'dim' }, 'Nothing on the ticker')));
     },
     rotator(m, v, ctx) {
       const all = optionsOf(m, ctx), off = new Set((v.off || []).map(String));
       const items = ctx.rotItems(m, v), cur = ctx.rotIndex(m, v), now = Date.now();
-      const go = (idx, running = v.running) => setValue(m.id, { ...v, index: idx, running, startedAt: running ? now : 0 });
+      const at = () => { const cv = val(m), cx = E.makeCtx(A.project, A.values, Date.now()); return { cv, cur: cx.rotIndex(m, cv) }; };
+      const go = (idx, running) => { const { cv } = at(); if (running === undefined) running = cv.running; setValue(m.id, { ...cv, index: idx, running, startedAt: running ? Date.now() : 0 }); };
       return h('div', { class: 'col' },
         h('div', { class: 'rot-now' }, h('span', { class: 'rot-cur', 'data-tick': m.id, 'data-kind': 'rot' }, items[cur] ? items[cur].value : '—'),
           h('div', { class: 'rot-bar' }, h('span', { class: 'rot-fill', 'data-tick': m.id, 'data-kind': 'rotbar' }))),
         h('div', { class: 'row' },
-          h('button', { class: 'btn sm', onclick: () => go(cur - 1) }, '◀'),
-          h('button', { class: 'btn sm ' + (v.running ? '' : 'primary'), onclick: () => go(cur, !v.running) }, v.running ? '❚❚ Pause' : '▶ Auto'),
-          h('button', { class: 'btn sm', onclick: () => go(cur + 1) }, '▶'),
+          h('button', { class: 'btn sm', onclick: () => go(at().cur - 1) }, '◀'),
+          h('button', { class: 'btn sm ' + (v.running ? '' : 'primary'), onclick: () => { const x = at(); go(x.cur, !x.cv.running); } }, v.running ? '❚❚ Pause' : '▶ Auto'),
+          h('button', { class: 'btn sm', onclick: () => go(at().cur + 1) }, '▶'),
           h('span', { class: 'dim small' }, `every ${E.num(m.cfg.interval, 10)}s · ${items.length}/${all.length} on`)),
         h('div', { class: 'rot-list' }, all.map((o) => {
           const on = !off.has(o.value), idx = items.findIndex((x) => x.value === o.value);
           return h('div', { class: 'rot-item' + (idx === cur && on ? ' cur' : '') + (on ? '' : ' off') },
-            h('input', { type: 'checkbox', checked: on, onchange: (e) => { const s = new Set(off); e.target.checked ? s.delete(o.value) : s.add(o.value); setValue(m.id, { ...v, off: [...s], index: 0, startedAt: v.running ? now : 0 }); } }),
+            h('input', { type: 'checkbox', checked: on, onchange: (e) => { const cv = val(m), s = new Set((cv.off || []).map(String)); e.target.checked ? s.delete(o.value) : s.add(o.value); setValue(m.id, { ...cv, off: [...s], index: 0, startedAt: cv.running ? Date.now() : 0 }); } }),
             h('button', { class: 'linkish', disabled: !on, onclick: () => go(idx) }, o.value));
         })));
     },
     timer(m, v, ctx) {
-      const c = m.cfg, now = Date.now();
+      const c = m.cfg;
       const disp = h('div', { class: 'timer-disp', 'data-tick': m.id, 'data-kind': 'timer' }, ctx.timerText(m, v));
+      // every button works out the time at the moment it's pressed
+      const at = () => { const now = Date.now(); return { now, cv: val(m), cx: E.makeCtx(A.project, A.values, now) }; };
       // a typed time: Enter or the Set button
       const setBox = (placeholder, title, apply) => {
         const inp = h('input', { class: 'inp sm mono timer-in', placeholder, title });
@@ -810,46 +836,53 @@
         inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
         return h('div', { class: 'row timer-set' }, inp, h('button', { class: 'btn sm', onclick: go }, 'Set'));
       };
-      // next time the clock (in the module's time zone) reads hh:mm → a timestamp
-      const nextAt = (sec) => { let d = sec - E.secOfDay(now, c.tz); if (d <= 0) d += 86400; return now + Math.round(d * 1000); };
 
       if (c.mode === 'clock') {
         return h('div', { class: 'center col' }, disp,
           h('span', { class: 'dim small' }, [c.tz, v.offset ? 'set by hand' : ''].filter(Boolean).join(' · ')),
           setBox('14:30 or 2:30pm', 'Make the clock show this time', (t) => {
             const sec = E.parseClock(t); if (sec == null) return false;
+            const { now, cv } = at();
             let d = sec - E.secOfDay(now, c.tz); if (d > 43200) d -= 86400; if (d < -43200) d += 86400;
-            setValue(m.id, { ...v, offset: Math.round(d * 1000) }); return true;
+            setValue(m.id, { ...cv, offset: Math.round(d * 1000) }); return true;
           }),
-          v.offset ? h('button', { class: 'pill-btn', onclick: () => setValue(m.id, { ...v, offset: 0 }) }, '↺ Back to real time') : null);
+          v.offset ? h('button', { class: 'pill-btn', onclick: () => setValue(m.id, { ...val(m), offset: 0 }) }, '↺ Back to real time') : null);
       }
 
-      const el = ctx.timerElapsed(v);
       const down = c.mode === 'countdown';
       const adj = (ms) => {
-        if (down && v.target) return setValue(m.id, { ...v, target: E.num(v.target) + ms });
-        setValue(m.id, { ...v, acc: Math.max(0, E.num(v.acc) + (down ? -ms : ms)) });
+        const { cv } = at();
+        if (down && cv.target) return setValue(m.id, { ...cv, target: E.num(cv.target) + ms });
+        setValue(m.id, { ...cv, acc: Math.max(0, E.num(cv.acc) + (down ? -ms : ms)) });
       };
-      const toLength = { ...v, target: 0, dur: Math.max(0, ctx.timerLeft(m, v)), acc: 0, startedAt: 0, running: false };
-      const startStop = v.target
-        ? h('button', { class: 'btn', onclick: () => setValue(m.id, toLength) }, '❚❚ Pause')
-        : h('button', { class: 'btn ' + (v.running ? '' : 'primary'), onclick: () => setValue(m.id, v.running ? { ...v, running: false, startedAt: 0, acc: el } : { ...v, running: true, startedAt: now, acc: E.num(v.acc) }) }, v.running ? '❚❚ Pause' : '▶ Start');
-      const reset = h('button', { class: 'btn', title: down ? `Back to ${E.fmtDur(ctx.timerDur(m, { ...v, dur: null }), 'auto')}` : 'Back to zero', onclick: () => setValue(m.id, { ...v, target: 0, dur: null, running: v.target ? false : v.running, startedAt: v.running && !v.target ? now : 0, acc: 0 }) }, '↺ Reset');
+      const startStop = () => {
+        const { now, cv, cx } = at();
+        if (cv.target) return setValue(m.id, { ...cv, target: 0, dur: Math.max(0, cx.timerLeft(m, cv)), acc: 0, startedAt: 0, running: false });
+        if (cv.running) return setValue(m.id, { ...cv, running: false, startedAt: 0, acc: cx.timerElapsed(cv) });
+        setValue(m.id, { ...cv, running: true, startedAt: now, acc: E.num(cv.acc) });
+      };
+      const reset = () => { const { now, cv } = at(); setValue(m.id, { ...cv, target: 0, dur: null, running: cv.target ? false : cv.running, startedAt: cv.running && !cv.target ? now : 0, acc: 0 }); };
+      const runningNow = v.running || (down && v.target);
       return h('div', { class: 'col center' }, disp,
         down && v.target ? h('span', { class: 'chip on' }, 'Counting down to ' + E.clockText(E.num(v.target), 'hh:mm', c.tz)) : null,
-        h('div', { class: 'row wrap center' }, startStop, reset),
+        h('div', { class: 'row wrap center' },
+          h('button', { class: 'btn ' + (runningNow ? '' : 'primary'), onclick: startStop }, runningNow ? '❚❚ Pause' : '▶ Start'),
+          h('button', { class: 'btn', title: down ? `Back to ${E.fmtDur(ctx.timerDur(m, { ...v, dur: null }), 'auto')}` : 'Back to zero', onclick: reset }, '↺ Reset')),
         h('div', { class: 'row wrap center' }, [['−1m', -60000], ['−10s', -10000], ['+10s', 10000], ['+1m', 60000]].map(([l, ms]) => h('button', { class: 'pill-btn', onclick: () => adj(ms) }, l))),
         h('div', { class: 'row wrap center' },
           setBox(down ? 'Length: 5:00, 90s, 1h' : 'Time: 12:30', down ? 'Set how long the countdown runs (it keeps running if it is running)' : 'Set the stopwatch to this time',
             (t) => {
               const ms = E.parseDur(t); if (ms == null) return false;
-              if (down) setValue(m.id, { ...v, target: 0, dur: ms, acc: 0, startedAt: v.running ? now : 0 });
-              else setValue(m.id, { ...v, acc: ms, startedAt: v.running ? now : 0 });
+              const { now, cv } = at();
+              if (down) setValue(m.id, { ...cv, target: 0, dur: ms, acc: 0, startedAt: cv.running ? now : 0 });
+              else setValue(m.id, { ...cv, acc: ms, startedAt: cv.running ? now : 0 });
               return true;
             }),
           down ? setBox('Until: 14:30', 'Count down to this time of day — starts straight away', (t) => {
             const sec = E.parseClock(t); if (sec == null) return false;
-            setValue(m.id, { ...v, target: nextAt(sec), running: false, startedAt: 0, acc: 0 }); return true;
+            const { now, cv } = at();
+            let d = sec - E.secOfDay(now, c.tz); if (d <= 0) d += 86400;
+            setValue(m.id, { ...cv, target: now + Math.round(d * 1000), running: false, startedAt: 0, acc: 0 }); return true;
           }) : null));
     },
     template(m, v, ctx) {
@@ -960,12 +993,12 @@
     switch (f.t) {
       case 'text': {
         const i = h('input', { class: 'inp' + (f.mono ? ' mono' : ''), value: str(v), placeholder: f.placeholder || '' });
-        i.addEventListener('input', () => { const x = f.upper ? i.value.toUpperCase().replace(/[^A-Z0-9_ ]/g, '') : i.value; if (f.upper && x !== i.value) { const p = i.selectionStart; i.value = x; i.setSelectionRange(p, p); } later('fld', () => upd((mm) => { mm.cfg[f.k] = x; }, false), 200); });
+        i.addEventListener('input', () => { const x = f.upper ? i.value.toUpperCase().replace(/[^A-Z0-9_ ]/g, '') : i.value; if (f.upper && x !== i.value) { const p = i.selectionStart; i.value = x; i.setSelectionRange(p, p); } later('fld:' + m.id + ':' + f.k, () => upd((mm) => { mm.cfg[f.k] = x; }, false), 200); });
         return wrap(i);
       }
       case 'textarea': {
         const i = h('textarea', { class: 'inp' + (f.mono ? ' mono' : ''), rows: 4, value: str(v) });
-        i.addEventListener('input', () => later('fld', () => upd((mm) => { mm.cfg[f.k] = i.value; }, false), 250));
+        i.addEventListener('input', () => later('fld:' + m.id + ':' + f.k, () => upd((mm) => { mm.cfg[f.k] = i.value; }, false), 250));
         return wrap(i);
       }
       case 'number': return wrap(h('input', { class: 'inp', type: 'number', value: v === '' || v == null ? '' : v, onchange: (e) => upd((mm) => { mm.cfg[f.k] = e.target.value === '' ? '' : E.num(e.target.value); }) }));
