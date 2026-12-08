@@ -42,7 +42,7 @@ Each controller's **vMix link** tab has:
 Anyone with a controller's link can run it from any browser, and every open copy stays in sync. Data lives in the same Firebase Realtime Database as Screwball Scramble, under `patchbay/`.
 
 One-time setup:
-1. **GitHub Pages:** repo *Settings → Pages → Source: GitHub Actions*. Every push to `main` runs the tests and publishes `public/`.
+1. **GitHub Pages:** (site: https://thetex141.github.io/AB-Live-Patchbay/) repo *Settings → Pages → Source: GitHub Actions*. Every push to `main` runs the tests and publishes `public/`.
 2. **Firebase rules:** *AB Live Timesheets → Realtime Database → Rules*: paste `database.rules.json` (it keeps the `scramble` rules and adds `patchbay`) → **Publish**.
 3. **Feed Worker:** see `worker/README.md`.
 4. *(Optional)* custom domain: add `public/CNAME` and a GoDaddy CNAME record pointing to `thetex141.github.io`.

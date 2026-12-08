@@ -11,7 +11,7 @@
       ".read": true,
       "$controller": {
         ".write": true,
-        ".validate": "$controller.matches(/^[A-Za-z0-9_-]{1,64}$/)"
+        ".validate": "$controller.matches(/^[A-Za-z0-9_-]+$/)"
       }
     }
   }
