@@ -46,6 +46,38 @@
     }
   }
 
+  // "1:30:00", "5:00", "90", "90s", "5m", "1h 30m" → milliseconds (null if it can't be read)
+  function parseDur(text) {
+    const t = str(text).trim().toLowerCase();
+    if (!t) return null;
+    if (/^\d+(\.\d+)?$/.test(t)) return Math.round(parseFloat(t) * 1000);
+    if (/^\d+(:\d{1,2}){1,2}(\.\d+)?$/.test(t)) {
+      const p = t.split(':').map(parseFloat);
+      const sec = p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + p[1];
+      return Math.round(sec * 1000);
+    }
+    const re = /(\d+(?:\.\d+)?)\s*(h|hr|hrs|hours?|m|min|mins|minutes?|s|sec|secs|seconds?)/g;
+    let m, ms = 0, hit = false;
+    while ((m = re.exec(t))) { hit = true; const u = m[2][0]; ms += parseFloat(m[1]) * (u === 'h' ? 3600000 : u === 'm' ? 60000 : 1000); }
+    return hit ? Math.round(ms) : null;
+  }
+  // "14:30", "14:30:15", "2:30pm", "9am" → seconds after midnight (null if it can't be read)
+  function parseClock(text) {
+    const t = str(text).trim().toLowerCase().replace(/\s+/g, '');
+    const m = t.match(/^(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?(am|pm)?$/);
+    if (!m) return null;
+    let h = +m[1]; const mi = +(m[2] || 0), se = +(m[3] || 0);
+    if (m[4] === 'pm' && h < 12) h += 12;
+    if (m[4] === 'am' && h === 12) h = 0;
+    if (h > 23 || mi > 59 || se > 59 || (!m[2] && !m[4])) return null;
+    return h * 3600 + mi * 60 + se;
+  }
+  // seconds after midnight right now, in a time zone (or the computer's own)
+  function secOfDay(now, tz) {
+    const [h, m, s] = clockText(now, 'hh:mm:ss', tz).split(':').map(Number);
+    return h * 3600 + m * 60 + s + (now % 1000) / 1000;
+  }
+
   function clockText(now, fmt, tz) {
     try {
       const o = { hour: '2-digit', minute: '2-digit', hour12: false };
@@ -185,6 +217,60 @@
       },
     },
 
+    matches: {
+      name: 'Matches (fixtures & standings)', icon: '⚔⚔', cat: 'Esports', desc: 'Several A vs B matches in one module — fixtures, results and the live match — with an automatic standings table.',
+      size: [12, 7], cfg: {
+        label: 'Matches', key: 'MATCHES', count: 4, labels: '', format: 'BO3', scores: true, times: true, status: true,
+        standings: true, winPts: 3, drawPts: 1, lossPts: 0, sortBy: 'pts',
+        source: 'list', list: '', col: '', options: '', extra: [], filterCol: '', filterBy: '', imgPath: '', imgCol: '', imgSuffix: '',
+      },
+      val: { rows: [], live: 0 },
+      fields: [...BASE,
+        { k: 'count', label: 'Matches to start with', t: 'number' },
+        { k: 'labels', label: 'Match names (one per line, e.g. Quarter-final 1)', t: 'textarea' },
+        { k: 'format', label: 'Series', t: 'select', options: [['', 'None'], ['BO1', 'Best of 1'], ['BO3', 'Best of 3'], ['BO5', 'Best of 5'], ['BO7', 'Best of 7']] },
+        { k: 'scores', label: 'Scores', t: 'bool' }, { k: 'times', label: 'Start times', t: 'bool' }, { k: 'status', label: 'Status (Upcoming / Live / Final)', t: 'bool' },
+        { k: 'standings', label: 'Work out a standings table from the results', t: 'bool', group: 'Standings' },
+        { k: 'winPts', label: 'Points for a win', t: 'number', when: (c) => c.standings },
+        { k: 'drawPts', label: 'Points for a draw', t: 'number', when: (c) => c.standings },
+        { k: 'lossPts', label: 'Points for a loss', t: 'number', when: (c) => c.standings },
+        { k: 'sortBy', label: 'Rank by', t: 'select', options: [['pts', 'Points, then score difference'], ['wins', 'Wins, then score difference'], ['diff', 'Score difference']], when: (c) => c.standings },
+        ...SOURCE_FIELDS, ...IMAGE_FIELDS],
+      out: (m, v, ctx) => {
+        const c = m.cfg, M = ctx.matchRows(m, v);
+        const names = lines(c.labels);
+        const col = (f, fn, kind = 'text') => ({ f, kind, rows: M.map(fn) });
+        const o = [col('LABEL', (r, i) => names[i] || `Match ${i + 1}`)];
+        if (c.times) o.push(col('TIME', (r) => str(r.time)));
+        o.push(col('A_NAME', (r) => str(r.a)), col('B_NAME', (r) => str(r.b)));
+        if (c.scores) o.push(col('A_SCORE', (r) => (r.played ? String(r.sa) : '')), col('B_SCORE', (r) => (r.played ? String(r.sb) : '')), col('SCORE', (r) => (r.played ? `${r.sa} - ${r.sb}` : '')));
+        for (const side of ['A', 'B']) for (const x of ctx.extras(m, M.map((r) => (side === 'A' ? r.ra : r.rb)))) o.push({ ...x, f: side + '_' + x.f });
+        if (c.imgPath) o.push(col('A_LOGO', (r) => ctx.imgFor(m, r.a, r.ra), 'image'), col('B_LOGO', (r) => ctx.imgFor(m, r.b, r.rb), 'image'));
+        o.push(col('WINNER', (r) => r.winner));
+        if (c.status) o.push(col('STATUS', (r) => r.status));
+        o.push(col('LIVE', (r, i) => (i === v.live ? 'TRUE' : 'FALSE')));
+        // the match that's on now, as single values — ready for a scorebug
+        const cur = M[v.live] || M[0];
+        if (cur) {
+          o.push({ f: 'LIVE_LABEL', kind: 'text', rows: [names[v.live] || `Match ${v.live + 1}`] },
+            { f: 'LIVE_A_NAME', kind: 'text', rows: [str(cur.a)] }, { f: 'LIVE_B_NAME', kind: 'text', rows: [str(cur.b)] });
+          if (c.scores) o.push({ f: 'LIVE_A_SCORE', kind: 'text', rows: [String(cur.sa)] }, { f: 'LIVE_B_SCORE', kind: 'text', rows: [String(cur.sb)] });
+          if (c.imgPath) o.push({ f: 'LIVE_A_LOGO', kind: 'image', rows: [ctx.imgFor(m, cur.a, cur.ra)] }, { f: 'LIVE_B_LOGO', kind: 'image', rows: [ctx.imgFor(m, cur.b, cur.rb)] });
+        }
+        if (c.standings) {
+          const T = ctx.standings(m, M);
+          o.push({ f: 'TABLE_POS', kind: 'text', rows: T.map((t) => ordinal(t.pos)) },
+            { f: 'TABLE_TEAM', kind: 'text', rows: T.map((t) => t.team) },
+            { f: 'TABLE_P', kind: 'text', rows: T.map((t) => String(t.p)) }, { f: 'TABLE_W', kind: 'text', rows: T.map((t) => String(t.w)) },
+            { f: 'TABLE_D', kind: 'text', rows: T.map((t) => String(t.d)) }, { f: 'TABLE_L', kind: 'text', rows: T.map((t) => String(t.l)) },
+            { f: 'TABLE_DIFF', kind: 'text', rows: T.map((t) => (t.diff > 0 ? '+' : '') + t.diff) }, { f: 'TABLE_PTS', kind: 'text', rows: T.map((t) => String(t.pts)) });
+          for (const x of ctx.extras(m, T.map((t) => t.row))) o.push({ ...x, f: 'TABLE_' + x.f });
+          if (c.imgPath) o.push({ f: 'TABLE_LOGO', kind: 'image', rows: T.map((t) => ctx.imgFor(m, t.team, t.row)) });
+        }
+        return o;
+      },
+    },
+
     veto: {
       name: 'Map veto', icon: '⛌', cat: 'Esports', desc: 'Ban / pick / decider sequence linked to a Match, with map images, sides and results.',
       size: [8, 6], cfg: {
@@ -315,13 +401,13 @@
     timer: {
       name: 'Timer / clock', icon: '◷', cat: 'Data', desc: 'Countdown, stopwatch or time-of-day clock.',
       size: [4, 3], cfg: { label: 'Back in', key: 'TIMER', mode: 'countdown', duration: 300, format: 'auto', endText: '', tz: '' },
-      val: { running: false, startedAt: 0, acc: 0 },
+      val: { running: false, startedAt: 0, acc: 0, dur: null, target: 0, offset: 0 },
       fields: [...BASE, { k: 'mode', label: 'Mode', t: 'select', options: [['countdown', 'Countdown'], ['stopwatch', 'Stopwatch'], ['clock', 'Clock (time of day)']] },
         { k: 'duration', label: 'Countdown length (seconds)', t: 'number', when: (c) => c.mode === 'countdown' },
         { k: 'format', label: 'Format', t: 'select', options: [['auto', 'Auto (m:ss / h:mm:ss)'], ['mm:ss', 'mm:ss'], ['hh:mm:ss', 'hh:mm:ss'], ['m:ss.cc', 'm:ss.cc'], ['seconds', 'Seconds']] },
         { k: 'endText', label: 'Text when it reaches zero', t: 'text', when: (c) => c.mode === 'countdown' },
         { k: 'tz', label: 'Time zone (e.g. Europe/London)', t: 'text', when: (c) => c.mode === 'clock' }],
-      out: (m, v, ctx) => [{ f: '', kind: 'text', rows: [ctx.timerText(m, v)] }, { f: 'RUNNING', kind: 'text', rows: [m.cfg.mode === 'clock' || v.running ? 'TRUE' : 'FALSE'] }],
+      out: (m, v, ctx) => [{ f: '', kind: 'text', rows: [ctx.timerText(m, v)] }, { f: 'RUNNING', kind: 'text', rows: [m.cfg.mode === 'clock' || v.running || (m.cfg.mode === 'countdown' && v.target && ctx.timerLeft(m, v) > 0) ? 'TRUE' : 'FALSE'] }],
     },
 
     template: {
@@ -477,6 +563,38 @@
       if (!['BO1', 'BO3', 'BO5'].includes(f)) f = 'BO3';
       return str(m.cfg['seq' + f]).split(/[,\s]+/).map((s) => s.trim().toUpperCase()).filter(Boolean);
     }
+    // matches module: one clean record per match
+    function matchRows(m, v) {
+      const n = Math.max(num(m.cfg.count, 0), (v.rows || []).length, 1);
+      const bo = parseInt(str(m.cfg.format).replace(/\D/g, ''), 10) || 0, need = bo ? Math.ceil(bo / 2) : 0;
+      return Array.from({ length: n }, (_, i) => {
+        const r = (v.rows || [])[i] || {};
+        const sa = num(r.sa), sb = num(r.sb);
+        const status = m.cfg.status ? str(r.status) || (i === v.live ? 'Live' : 'Upcoming') : '';
+        const final = m.cfg.status ? status === 'Final' : !!(need && (sa >= need || sb >= need));
+        const played = final || status === 'Live' || sa > 0 || sb > 0;
+        const winner = final || (need && (sa >= need || sb >= need)) ? (sa > sb ? str(r.a) : sb > sa ? str(r.b) : '') : '';
+        return { a: str(r.a), b: str(r.b), sa, sb, time: str(r.time), status, final, played, winner, ra: rowFor(m, r.a), rb: rowFor(m, r.b) };
+      });
+    }
+    function standings(m, M) {
+      const c = m.cfg, T = new Map();
+      const team = (name, row) => { if (!T.has(name)) T.set(name, { team: name, row, p: 0, w: 0, d: 0, l: 0, sf: 0, sa: 0, pts: 0 }); return T.get(name); };
+      // every team in a fixture appears, even before it has played
+      for (const r of M) { if (r.a) team(r.a, r.ra); if (r.b) team(r.b, r.rb); }
+      for (const r of M) {
+        if (!r.final || !r.a || !r.b) continue;
+        const A = team(r.a), B = team(r.b);
+        A.p++; B.p++; A.sf += r.sa; A.sa += r.sb; B.sf += r.sb; B.sa += r.sa;
+        if (r.sa > r.sb) { A.w++; B.l++; } else if (r.sb > r.sa) { B.w++; A.l++; } else { A.d++; B.d++; }
+      }
+      const list = [...T.values()].map((t) => ({ ...t, diff: t.sf - t.sa, pts: t.w * num(c.winPts, 3) + t.d * num(c.drawPts, 1) + t.l * num(c.lossPts, 0) }));
+      const key = (t) => (c.sortBy === 'wins' ? [t.w, t.diff, t.sf] : c.sortBy === 'diff' ? [t.diff, t.sf, t.w] : [t.pts, t.diff, t.sf]);
+      list.sort((a, b) => { const x = key(a), y = key(b); for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return y[i] - x[i]; return a.team.localeCompare(b.team); });
+      let last = null;
+      list.forEach((t, i) => { const k = key(t).join('|'); t.pos = k === last ? list[i - 1].pos : i + 1; last = k; });
+      return list;
+    }
     function rotItems(m, v) { const off = new Set((v.off || []).map(String)); return options(m).filter((o) => !off.has(o.value)); }
     function rotIndex(m, v) {
       const n = rotItems(m, v).length;
@@ -486,12 +604,14 @@
       return ((i % n) + n) % n;
     }
     function timerElapsed(v) { return num(v.acc) + (v.running && v.startedAt ? now - num(v.startedAt) : 0); }
+    // countdown length: the operator's own (set live) or the one in the module settings
+    function timerDur(m, v) { return v.dur != null && v.dur !== '' ? num(v.dur) : num(m.cfg.duration, 300) * 1000; }
+    function timerLeft(m, v) { return v.target ? num(v.target) - now : timerDur(m, v) - timerElapsed(v); }
     function timerText(m, v) {
       const c = m.cfg;
-      if (c.mode === 'clock') return clockText(now, c.format === 'hh:mm:ss' ? 'hh:mm:ss' : 'hh:mm', c.tz);
-      const el = timerElapsed(v);
-      if (c.mode === 'stopwatch') return fmtDur(el, c.format, true);
-      const left = num(c.duration, 300) * 1000 - el;
+      if (c.mode === 'clock') return clockText(now + num(v.offset), c.format === 'hh:mm:ss' ? 'hh:mm:ss' : 'hh:mm', c.tz);
+      if (c.mode === 'stopwatch') return fmtDur(timerElapsed(v), c.format, true);
+      const left = timerLeft(m, v);
       if (left <= 0 && str(c.endText)) return str(c.endText);
       return fmtDur(left, c.format, false);
     }
@@ -506,7 +626,7 @@
         return up ? out.toUpperCase() : out;
       });
     }
-    return { now, project, values, cols, blank, list: listById, pathOf, img, options, rowFor, extras, imgFor, images, vetoTeams, vetoSeq, rotItems, rotIndex, timerElapsed, timerText, col, render };
+    return { now, project, values, cols, blank, list: listById, pathOf, img, options, rowFor, extras, imgFor, images, vetoTeams, vetoSeq, rotItems, rotIndex, matchRows, standings, timerElapsed, timerDur, timerLeft, timerText, col, render };
   }
 
   // ------------------------------------------------------------------ output
@@ -572,7 +692,7 @@
 
   function needsTick(project, values) {
     return allModules(project).some((m) => {
-      if (m.type === 'timer') { const v = valueOf(m, values); return m.cfg.mode === 'clock' || v.running; }
+      if (m.type === 'timer') { const v = valueOf(m, values); return m.cfg.mode === 'clock' || v.running || (m.cfg.mode === 'countdown' && !!v.target); }
       if (m.type === 'rotator') return valueOf(m, values).running;
       return false;
     });
@@ -622,11 +742,12 @@
         const head2 = M('heading', 0, 0, 12, 1, { text: 'Match', sub: 'Teams, scores and veto' });
         const std = M('table', 0, 1, 8, 7, { label: 'Group standings', key: 'GROUP', columns: [{ name: 'Team', type: 'list', list: teams.id, col: 'Team', imgPath: fLogos.id, extra: [] }, { name: 'W', type: 'number' }, { name: 'L', type: 'number' }, { name: 'Pts', type: 'number' }], rows: 4, sortBy: 'Pts', sortDir: 'desc', rank: true });
         const gtitle = M('text', 8, 1, 4, 2, { label: 'Group title', key: 'GROUP_TITLE', presets: 'Standings Group A\nStandings Group B' });
+        const fixtures = M('matches', 0, 8, 12, 9, { label: 'Group B matches', key: 'GROUPB', labels: 'Round 1 · Match 1\nRound 1 · Match 2\nRound 2 · Match 1\nRound 2 · Match 2', list: teams.id, col: 'Team', extra: ['Tricode'], imgPath: fLogos.id, format: 'BO3' });
 
         p.pages = [
           { id: uid('p'), name: 'Show', modules: [head1, game, show, day, talent, ticker, brk, spon, clock] },
           { id: uid('p'), name: 'Match', modules: [head2, match, title, veto, swap] },
-          { id: uid('p'), name: 'Standings', modules: [std, gtitle] },
+          { id: uid('p'), name: 'Standings', modules: [std, gtitle, fixtures] },
         ];
         const values = {
           [game.id]: 'CS2', [show.id]: 'CS2 Finals', [day.id]: 'Day 1',
@@ -636,6 +757,7 @@
           [veto.id]: { rows: [{ map: 'Anubis' }, { map: 'Mirage' }, { map: 'Ancient', side: 'CT SIDE', winner: 'A', score: '13-9' }, { map: 'Nuke', side: 'T SIDE' }, { map: 'Train' }, { map: 'Dust 2' }, { map: 'Inferno' }] },
           [std.id]: { rows: [['Team Alpha', 2, 0, 6], ['Team Bravo', 1, 1, 3], ['Team Charlie', 1, 1, 3], ['Team Delta', 0, 2, 0]] },
           [gtitle.id]: 'Standings Group A',
+          [fixtures.id]: { live: 2, rows: [{ a: 'Team Alpha', b: 'Team Charlie', sa: 2, sb: 1, status: 'Final', time: '12:00' }, { a: 'Team Bravo', b: 'Team Delta', sa: 0, sb: 2, status: 'Final', time: '13:00' }, { a: 'Team Alpha', b: 'Team Delta', sa: 1, sb: 0, time: '14:00' }, { a: 'Team Bravo', b: 'Team Charlie', time: '15:00' }] },
         };
         return { project: p, values };
       },
@@ -683,7 +805,7 @@
 
   return {
     renameRefs, TYPES, CATEGORIES, TEMPLATES, uid, keyify, lines, str, clone, num, ordinal, fmtDur,
-    defaultsFor, valueOf, newProject, sanitizeProject, allModules, findModule, makeCtx, columnName,
+    parseDur, parseClock, secOfDay, clockText, defaultsFor, valueOf, newProject, sanitizeProject, allModules, findModule, makeCtx, columnName,
     buildColumns, buildOutput, buildTable, buildData, needsTick,
   };
 });

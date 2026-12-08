@@ -626,6 +626,50 @@
           win ? h('span', { class: 'tally on' }, win + ' wins') : null),
         side('b', 'sb', c.nameB || 'Team B'));
     },
+    matches(m, v, ctx) {
+      const c = m.cfg, M = ctx.matchRows(m, v), names = E.lines(c.labels);
+      const rows = M.map((_, i) => ({ ...((v.rows || [])[i] || {}) }));
+      const save = (nr, patch = {}, quiet) => setValue(m.id, { ...v, rows: nr, ...patch }, { quiet });
+      const set = (i, patch, quiet) => { const nr = rows.map((r) => ({ ...r })); nr[i] = { ...nr[i], ...patch }; save(nr, {}, quiet); };
+      const mini = (val, onset) => h('div', { class: 'mini-step' },
+        h('button', { onclick: () => onset(Math.max(0, E.num(val) - 1)) }, '−'),
+        h('span', { class: 'ms-val' }, E.num(val)),
+        h('button', { onclick: () => onset(E.num(val) + 1) }, '+'));
+      const team = (i, k, r, side) => h('div', { class: 'mt-team mt-' + side },
+        selectEl(m, ctx, r[k] || '', (x) => set(i, { [k]: x }), { exclude: new Set([r[k === 'a' ? 'b' : 'a']]) }),
+        extrasLine(m, ctx, r[k]));
+      const list = h('div', { class: 'mt-list' }, M.map((mr, i) => {
+        const r = rows[i], live = i === v.live;
+        return h('div', { class: 'mt-row' + (live ? ' live' : '') + (mr.final ? ' final' : '') },
+          h('div', { class: 'mt-meta' },
+            h('span', { class: 'mt-label' }, names[i] || `Match ${i + 1}`),
+            c.times ? h('input', { class: 'inp sm mono mt-time', placeholder: 'time', value: r.time || '', oninput: (e) => set(i, { time: e.target.value }, true) }) : null),
+          team(i, 'a', r, 'a'),
+          c.scores ? mini(r.sa, (n) => set(i, { sa: n })) : null,
+          h('span', { class: 'mt-vs' }, mr.winner ? '✓' : 'vs'),
+          c.scores ? mini(r.sb, (n) => set(i, { sb: n })) : null,
+          team(i, 'b', r, 'b'),
+          h('div', { class: 'mt-ctl' },
+            c.status ? h('div', { class: 'seg sm' }, ['Upcoming', 'Live', 'Final'].map((st) => h('button', { class: mr.status === st ? 'on' : '', onclick: () => set(i, { status: st }) }, st))) : null,
+            h('button', { class: 'btn xs ' + (live ? 'primary' : 'ghost'), title: 'Make this the match on air (the LIVE_ columns)', onclick: () => save(rows, { live: i }) }, live ? '● On air' : 'Put on air'),
+            h('button', { class: 'icon-x sm', title: 'Swap teams', onclick: () => set(i, { a: r.b || '', b: r.a || '', sa: r.sb || 0, sb: r.sa || 0 }) }, '⇄'),
+            M.length > 1 ? h('button', { class: 'icon-x sm', title: 'Delete match', onclick: () => { if (confirm('Delete this match?')) save(rows.filter((_, k) => k !== i), { live: Math.max(0, Math.min(v.live > i ? v.live - 1 : v.live, M.length - 2)) }); } }, '×') : null));
+      }));
+      let table = null;
+      if (c.standings) {
+        const T = ctx.standings(m, M);
+        table = h('div', { class: 'table-scroll' }, h('table', { class: 'grid-table mt-table' },
+          h('thead', null, h('tr', null, ['Pos', 'Team', 'P', 'W', 'D', 'L', '+/−', 'Pts'].map((x) => h('th', null, x)))),
+          h('tbody', null, T.length ? T.map((t) => h('tr', null, h('td', { class: 'num' }, E.ordinal(t.pos)), h('td', null, t.team), h('td', null, t.p), h('td', null, t.w), h('td', null, t.d), h('td', null, t.l), h('td', null, (t.diff > 0 ? '+' : '') + t.diff), h('td', null, h('b', null, t.pts))))
+            : h('tr', null, h('td', { colspan: 8, class: 'dim' }, 'Pick teams to start the table')))));
+      }
+      return h('div', { class: 'col' }, list,
+        h('div', { class: 'row wrap' },
+          h('button', { class: 'btn sm', onclick: () => save([...rows, {}]) }, '+ Match'),
+          h('button', { class: 'btn sm ghost', onclick: () => { if (confirm('Clear every score and status?')) save(rows.map((r) => ({ a: r.a, b: r.b, time: r.time }))); } }, 'Reset scores'),
+          c.standings ? h('span', { class: 'dim small' }, `Table counts ${c.status ? 'matches marked Final' : 'finished series'} · win ${E.num(c.winPts, 3)} / draw ${E.num(c.drawPts, 1)} / loss ${E.num(c.lossPts, 0)}`) : null),
+        table);
+    },
     veto(m, v, ctx) {
       const c = m.cfg, seq = ctx.vetoSeq(m), teams = ctx.vetoTeams(m);
       const rows = seq.map((_, i) => ({ ...((v.rows || [])[i] || {}) }));
@@ -713,14 +757,54 @@
     timer(m, v, ctx) {
       const c = m.cfg, now = Date.now();
       const disp = h('div', { class: 'timer-disp', 'data-tick': m.id, 'data-kind': 'timer' }, ctx.timerText(m, v));
-      if (c.mode === 'clock') return h('div', { class: 'center col' }, disp, c.tz ? h('span', { class: 'dim small' }, c.tz) : null);
+      // a typed time: Enter or the Set button
+      const setBox = (placeholder, title, apply) => {
+        const inp = h('input', { class: 'inp sm mono timer-in', placeholder, title });
+        const go = () => { const t = inp.value; inp.blur(); if (apply(t)) inp.value = ''; else { inp.focus(); inp.classList.add('bad'); toast('Couldn’t read “' + inp.value + '”'); setTimeout(() => inp.classList.remove('bad'), 1200); } };
+        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+        return h('div', { class: 'row timer-set' }, inp, h('button', { class: 'btn sm', onclick: go }, 'Set'));
+      };
+      // next time the clock (in the module's time zone) reads hh:mm → a timestamp
+      const nextAt = (sec) => { let d = sec - E.secOfDay(now, c.tz); if (d <= 0) d += 86400; return now + Math.round(d * 1000); };
+
+      if (c.mode === 'clock') {
+        return h('div', { class: 'center col' }, disp,
+          h('span', { class: 'dim small' }, [c.tz, v.offset ? 'set by hand' : ''].filter(Boolean).join(' · ')),
+          setBox('14:30 or 2:30pm', 'Make the clock show this time', (t) => {
+            const sec = E.parseClock(t); if (sec == null) return false;
+            let d = sec - E.secOfDay(now, c.tz); if (d > 43200) d -= 86400; if (d < -43200) d += 86400;
+            setValue(m.id, { ...v, offset: Math.round(d * 1000) }); return true;
+          }),
+          v.offset ? h('button', { class: 'pill-btn', onclick: () => setValue(m.id, { ...v, offset: 0 }) }, '↺ Back to real time') : null);
+      }
+
       const el = ctx.timerElapsed(v);
-      const adj = (ms) => setValue(m.id, { ...v, acc: Math.max(0, E.num(v.acc) + (c.mode === 'countdown' ? -ms : ms)) });
+      const down = c.mode === 'countdown';
+      const adj = (ms) => {
+        if (down && v.target) return setValue(m.id, { ...v, target: E.num(v.target) + ms });
+        setValue(m.id, { ...v, acc: Math.max(0, E.num(v.acc) + (down ? -ms : ms)) });
+      };
+      const toLength = { ...v, target: 0, dur: Math.max(0, ctx.timerLeft(m, v)), acc: 0, startedAt: 0, running: false };
+      const startStop = v.target
+        ? h('button', { class: 'btn', onclick: () => setValue(m.id, toLength) }, '❚❚ Pause')
+        : h('button', { class: 'btn ' + (v.running ? '' : 'primary'), onclick: () => setValue(m.id, v.running ? { ...v, running: false, startedAt: 0, acc: el } : { ...v, running: true, startedAt: now, acc: E.num(v.acc) }) }, v.running ? '❚❚ Pause' : '▶ Start');
+      const reset = h('button', { class: 'btn', title: down ? `Back to ${E.fmtDur(ctx.timerDur(m, { ...v, dur: null }), 'auto')}` : 'Back to zero', onclick: () => setValue(m.id, { ...v, target: 0, dur: null, running: v.target ? false : v.running, startedAt: v.running && !v.target ? now : 0, acc: 0 }) }, '↺ Reset');
       return h('div', { class: 'col center' }, disp,
+        down && v.target ? h('span', { class: 'chip on' }, 'Counting down to ' + E.clockText(E.num(v.target), 'hh:mm', c.tz)) : null,
+        h('div', { class: 'row wrap center' }, startStop, reset),
+        h('div', { class: 'row wrap center' }, [['−1m', -60000], ['−10s', -10000], ['+10s', 10000], ['+1m', 60000]].map(([l, ms]) => h('button', { class: 'pill-btn', onclick: () => adj(ms) }, l))),
         h('div', { class: 'row wrap center' },
-          h('button', { class: 'btn ' + (v.running ? '' : 'primary'), onclick: () => setValue(m.id, v.running ? { running: false, startedAt: 0, acc: el } : { running: true, startedAt: now, acc: E.num(v.acc) }) }, v.running ? '❚❚ Pause' : '▶ Start'),
-          h('button', { class: 'btn', onclick: () => setValue(m.id, { running: v.running, startedAt: v.running ? now : 0, acc: 0 }) }, '↺ Reset')),
-        h('div', { class: 'row wrap center' }, [['−1m', -60000], ['−10s', -10000], ['+10s', 10000], ['+1m', 60000]].map(([l, ms]) => h('button', { class: 'pill-btn', onclick: () => adj(ms) }, l))));
+          setBox(down ? 'Length: 5:00, 90s, 1h' : 'Time: 12:30', down ? 'Set how long the countdown runs (it keeps running if it is running)' : 'Set the stopwatch to this time',
+            (t) => {
+              const ms = E.parseDur(t); if (ms == null) return false;
+              if (down) setValue(m.id, { ...v, target: 0, dur: ms, acc: 0, startedAt: v.running ? now : 0 });
+              else setValue(m.id, { ...v, acc: ms, startedAt: v.running ? now : 0 });
+              return true;
+            }),
+          down ? setBox('Until: 14:30', 'Count down to this time of day — starts straight away', (t) => {
+            const sec = E.parseClock(t); if (sec == null) return false;
+            setValue(m.id, { ...v, target: nextAt(sec), running: false, startedAt: 0, acc: 0 }); return true;
+          }) : null));
     },
     template(m, v, ctx) {
       const col = A.cols.find((c) => c.module === m.id);

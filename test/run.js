@@ -105,4 +105,30 @@ t('sanitize survives Firebase-style objects for arrays', () => {
   assert(Array.isArray(s.pages) && s.pages.length === 3);
 });
 
+t('timer: typed times, count to a time of day, clock set by hand', () => {
+  assert.strictEqual(E.parseDur('5:00'), 300000); assert.strictEqual(E.parseDur('1:30:00'), 5400000);
+  assert.strictEqual(E.parseDur('90'), 90000); assert.strictEqual(E.parseDur('1h 30m'), 5400000); assert.strictEqual(E.parseDur('abc'), null);
+  assert.strictEqual(E.parseClock('14:30'), 52200); assert.strictEqual(E.parseClock('2:30pm'), 52200); assert.strictEqual(E.parseClock('12am'), 0); assert.strictEqual(E.parseClock('25:00'), null);
+  const p = E.newProject('x');
+  const cd = { id: 'cd', type: 'timer', x: 0, y: 0, w: 4, h: 3, cfg: { ...E.TYPES.timer.cfg, duration: 60 } };
+  const ck = { id: 'ck', type: 'timer', x: 0, y: 3, w: 4, h: 3, cfg: { ...E.TYPES.timer.cfg, key: 'CLOCK', mode: 'clock', tz: 'UTC' } };
+  p.pages[0].modules.push(cd, ck);
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  let c = Object.fromEntries(E.buildColumns(p, { cd: { dur: 90000 } }, now).map((x) => [x.name, x.rows]));
+  assert.strictEqual(c.TIMER[0], '1:30');
+  c = Object.fromEntries(E.buildColumns(p, { cd: { target: now + 125000 }, ck: { offset: 3600000 } }, now).map((x) => [x.name, x.rows]));
+  assert.strictEqual(c.TIMER[0], '2:05'); assert.strictEqual(c.TIMER_RUNNING[0], 'TRUE');
+  assert.strictEqual(c.CLOCK[0], '13:00');
+});
+
+t('matches: several fixtures, live match, standings', () => {
+  const { p, v } = tpl('esports');
+  const c = Object.fromEntries(E.buildColumns(p, v, 0).map((x) => [x.name, x.rows]));
+  assert.deepStrictEqual(c.GROUPB_STATUS, ['Final', 'Final', 'Live', 'Upcoming']);
+  assert.strictEqual(c.GROUPB_LIVE_A_NAME[0], 'Team Alpha');
+  assert.deepStrictEqual(c.GROUPB_TABLE_TEAM.slice(0, 2), ['Team Delta', 'Team Alpha']);
+  assert.deepStrictEqual(c.GROUPB_TABLE_PTS, ['3', '3', '0', '0']);
+  assert.strictEqual(c.GROUPB_A_LOGO[1], 'D:\\Show\\Datalink\\Logos\\Team Bravo.png');
+});
+
 console.log(`\n  ${n} passed\n`);
