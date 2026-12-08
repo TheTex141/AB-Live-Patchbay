@@ -77,12 +77,14 @@
       async saveProject(p) { await ok(await fetch(url(p.id), { method: 'PATCH', keepalive: true, body: JSON.stringify({ project: JSON.stringify(p), meta: meta(p) }) })); },
       async saveValues(id, patch) { const b = {}; for (const [k, v] of Object.entries(patch)) b[k] = v === undefined ? null : JSON.stringify(v); await ok(await fetch(url(id, 'values'), { method: 'PATCH', keepalive: true, body: JSON.stringify(b) })); },
       async pushFeed(p, values) {
+        if (A.stale) return;   // a newer Patchbay is writing this feed — don't overwrite it
         const cols = E.buildColumns(p, values);
-        await fetch(url(p.id), { method: 'PATCH', body: JSON.stringify({ table: JSON.stringify(E.buildTable(p, values, Date.now(), cols)), data: JSON.stringify(E.buildData(p, values, Date.now(), cols)), output: E.buildOutput(p, values, Date.now(), cols) }) });
+        await fetch(url(p.id), { method: 'PATCH', body: JSON.stringify({ engine: E.VERSION, table: JSON.stringify(E.buildTable(p, values, Date.now(), cols)), data: JSON.stringify(E.buildData(p, values, Date.now(), cols)), output: E.buildOutput(p, values, Date.now(), cols) }) });
       },
       async remove(id) { await fetch(url(id), { method: 'DELETE' }); },
       subscribe(id, onProject, onValues, onState) {
-        const es1 = new EventSource(url(id, 'project')), es2 = new EventSource(url(id, 'values'));
+        const es1 = new EventSource(url(id, 'project')), es2 = new EventSource(url(id, 'values')), es3 = new EventSource(url(id, 'engine'));
+        es3.addEventListener('put', (e) => { const d = JSON.parse(e.data); if (d.path === '/' && Number(d.data) > E.VERSION) outdated(); });
         es1.addEventListener('put', (e) => { const d = JSON.parse(e.data); if (d.path === '/') onProject(d.data ? parse(d.data) : null); });
         const val = (e, merge) => {
           const d = JSON.parse(e.data);
@@ -91,7 +93,7 @@
         };
         es2.addEventListener('put', (e) => val(e, false)); es2.addEventListener('patch', (e) => val(e, true));
         for (const es of [es1, es2]) { es.onerror = () => onState(false); es.onopen = () => onState(true); }
-        return () => { es1.close(); es2.close(); };
+        return () => { es1.close(); es2.close(); es3.close(); };
       },
       feedURL(id, name = 'output') { return CFG.feedURL ? `${CFG.feedURL.replace(/\/+$/, '')}/c/${id}/${name}.json` : `${DB}/${ROOT}/${id}/output.json`; },
     };
@@ -213,6 +215,13 @@
     const id = params().get('c');
     if (id) return openController(id);
     showHome();
+  }
+  // this tab is running older code than another tab on the same controller
+  function outdated() {
+    if (A.stale) return;
+    A.stale = true;
+    const b = $('#banner'); b.hidden = false; b.innerHTML = '';
+    b.append('Patchbay has been updated. This tab is paused so it doesn’t overwrite the new vMix feed. ', h('button', { class: 'btn sm primary', onclick: () => location.reload() }, 'Reload now'));
   }
   function banner(text) { const b = $('#banner'); b.textContent = text; b.hidden = !text; }
 

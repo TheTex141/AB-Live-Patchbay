@@ -817,8 +817,11 @@
     for (const m of allModules(project)) if (m.type === 'template') m.cfg.lines = str(m.cfg.lines).replace(re, '{' + to);
   }
 
+  // Bump whenever the feed's shape changes. Open tabs on an older engine stop writing the feed and ask for a reload.
+  const VERSION = 4;
+
   return {
-    renameRefs, TYPES, CATEGORIES, TEMPLATES, uid, keyify, lines, str, clone, num, ordinal, fmtDur,
+    VERSION, renameRefs, TYPES, CATEGORIES, TEMPLATES, uid, keyify, lines, str, clone, num, ordinal, fmtDur,
     parseDur, parseClock, secOfDay, clockText, defaultsFor, valueOf, newProject, sanitizeProject, allModules, findModule, makeCtx, columnName,
     buildColumns, buildOutput, buildTable, buildData, needsTick,
   };
